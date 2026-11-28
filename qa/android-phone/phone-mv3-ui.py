@@ -1,4 +1,6 @@
 """Drive Kiwi only through observed Android UI nodes; stop where evidence is missing."""
+import csv
+from io import StringIO
 import os
 from pathlib import Path
 import re
@@ -21,10 +23,43 @@ def adb(*args, limit=25):
     return subprocess.check_output(ADB + list(args), timeout=limit)
 
 
-def screen():
+def ocr_nodes(png):
+    """Only the allowlisted test labels, observed on actual screenshots."""
+    labels = (WAIT, PASS, "Developer mode", "Load unpacked", FIXTURE, "Manage extensions",
+              "Extensions", "Extensions menu")
+    res = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
+                         input=png, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=12)
+    lines = {}
+    for row in csv.DictReader(StringIO(res.stdout.decode()), delimiter="\t"):
+        if row["level"] == "5" and row["text"] and float(row["conf"]) >= 35:
+            key = tuple(row[k] for k in ("block_num", "par_num", "line_num"))
+            lines.setdefault(key, []).append(row)
+    for rows in lines.values():
+        for label in labels:
+            words = label.split()
+            for idx in range(len(rows) - len(words) + 1):
+                match = rows[idx:idx + len(words)]
+                if norm(" ".join(r["text"] for r in match)) != norm(label):
+                    continue
+                left = min(int(r["left"]) for r in match)
+                top = min(int(r["top"]) for r in match)
+                right = max(int(r["left"]) + int(r["width"]) for r in match)
+                bottom = max(int(r["top"]) + int(r["height"]) for r in match)
+                yield ET.Element("node", {"text": label, "bounds": f"[{left},{top}][{right},{bottom}]",
+                                          "source": "screenshot-ocr"})
+
+
+def screen(png=None):
     adb("shell", "uiautomator", "dump", WINDOW, limit=12)
     raw = adb("exec-out", "cat", WINDOW)
-    return raw, list(ET.fromstring(raw).iter("node"))
+    nodes = list(ET.fromstring(raw).iter("node"))
+    if any(n.get("content-desc") == "Web View" or n.get("class") == "android.webkit.WebView" for n in nodes):
+        if png is None:
+            png = adb("exec-out", "screencap", "-p")
+        for visual in ocr_nodes(png):
+            if not any(named(existing, visual.get("text")) for existing in nodes):
+                nodes.append(visual)
+    return raw, nodes
 
 
 def foreground():
@@ -37,7 +72,9 @@ def snapshot(label, expected=None):
     png = adb("exec-out", "screencap", "-p")
     (OUT / f"{label}.png").write_bytes(png)
     (OUT / f"{label}.foreground.txt").write_text("\n".join(sorted(before)) + "\n")
-    raw, nodes = screen()
+    raw, nodes = screen(png)
+    (OUT / f"{label}.ocr.txt").write_text("\n".join(
+        n.get("text") for n in nodes if n.get("source") == "screenshot-ocr"))
     (OUT / f"{label}.xml").write_bytes(raw)
     if expected is not None and (before != {expected} or foreground() != {expected}):
         raise AssertionError(f"Unexpected foreground for {label}: {before}")
