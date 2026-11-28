@@ -328,9 +328,8 @@ def main():
     first_run()
     snapshot("02-browser-ready", PKG)
     fixture_page(WAIT, "03-baseline")
-    menu_visible = menu_check()
-    if not menu_visible:
-        manage_page()
+    # Verify local extension behavior before the known native-menu crash probe.
+    manage_page()
     nodes = snapshot("05-extension-management", PKG)
     load = lambda n: named(n, "Load unpacked")
     if not any(load(n) for n in nodes):
@@ -360,7 +359,7 @@ def main():
     snapshot("12-reboot-extension-list", PKG)
     fixture_page(PASS, "13-after-android-reboot")
     print("Local MV3 load, disable and persistence passed.")
-    if not menu_visible:
+    if not menu_check():
         raise AssertionError("Local MV3 worked but normal extension management navigation did not pass.")
 
 
