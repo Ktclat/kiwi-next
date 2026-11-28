@@ -165,30 +165,34 @@ def press(key):
     adb("shell", "input", "keyevent", key)
 
 
-def open_url(url, *, after_android_reboot=False):
-    canceled_default_prompt = False
+def settle_reboot_prompt(nodes, handled):
+    permission_ui = "com.android.permissioncontroller"
+    # Inspect the topmost window only; System UI can overlay the role prompt.
+    for label, owner, title_id, title, button_id, button in (
+        ("12a-system-ui-wait", "android", "android:id/alertTitle",
+         "System UI isn't responding", "android:id/aerr_wait", "Wait"),
+        ("12b-default-browser-cancel", permission_ui, permission_ui + ":id/title",
+         "Set Chromium as your default browser app?", "android:id/button2", "Cancel"),
+    ):
+        if not any(n.get("package") == owner and n.get("resource-id") == title_id
+                   and named(n, title) for n in nodes):
+            continue
+        if label in handled:
+            # Wait without an extra tap. A persistent prompt must still fail.
+            return True
+        choice = affordance(nodes, lambda n: n.get("package") == owner
+                            and n.get("resource-id") == button_id and named(n, button), button)
+        snapshot(label)
+        tap(choice)
+        handled.add(label)
+        return True
+    return False
 
+
+def open_url(url, *, reboot_prompts=None):
     def address_bar():
-        nonlocal canceled_default_prompt
         _, nodes = screen()
-        permission_ui = "com.android.permissioncontroller"
-        if after_android_reboot and not canceled_default_prompt and any(
-            n.get("package") == permission_ui
-            and n.get("resource-id") == permission_ui + ":id/title"
-            and named(n, "Set Chromium as your default browser app?")
-            for n in nodes
-        ):
-            # On the disposable API 35 phone, leave its default unchanged.
-            cancel = affordance(
-                nodes,
-                lambda n: n.get("package") == permission_ui
-                and n.get("resource-id") == "android:id/button2"
-                and named(n, "Cancel"),
-                "Android default-browser prompt Cancel",
-            )
-            snapshot("12a-default-browser-prompt")
-            tap(cancel)
-            canceled_default_prompt = True
+        if reboot_prompts is not None and settle_reboot_prompt(nodes, reboot_prompts):
             return []
         if foreground() != {PKG}:
             return []
@@ -210,23 +214,33 @@ def open_url(url, *, after_android_reboot=False):
             tap(affordance(exact, lambda n: True, "exact chrome://extensions suggestion"))
 
 
-def launch():
+def launch(*, reboot_prompts=None):
     result = adb("shell", "cmd", "package", "resolve-activity", "--brief",
                  "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", PKG).decode().strip()
     component = result.splitlines()[-1]
     if not re.fullmatch(re.escape(PKG) + r"/[.\w]+", component):
         raise AssertionError(f"Not a Kiwi launcher component: {component}")
     adb("shell", "am", "start", "-W", "-n", component)
-    eventually(lambda: foreground() == {PKG}, "Kiwi foreground")
+    def browser_resumed():
+        if foreground() == {PKG}:
+            return True
+        if reboot_prompts is not None:
+            settle_reboot_prompt(screen()[1], reboot_prompts)
+        return False
+
+    eventually(browser_resumed, "Kiwi foreground")
 
 
-def first_run():
+def first_run(*, reboot_prompts=None):
     recovered_launcher = False
     deadline = time.monotonic() + 85
     while time.monotonic() < deadline:
-        if foreground() != {PKG}:
-            raise AssertionError("Kiwi left foreground on initial launch")
         _, nodes = screen()
+        if reboot_prompts is not None and settle_reboot_prompt(nodes, reboot_prompts):
+            time.sleep(2)
+            continue
+        if foreground() != {PKG}:
+            raise AssertionError("Kiwi left foreground before its address bar was ready")
         if not recovered_launcher and any(
             node.get("resource-id") == "android:id/alertTitle" and named(node, "Quickstep isn't responding")
             for node in nodes
@@ -256,9 +270,9 @@ def first_run():
     raise AssertionError("First-run UI blocked access to address bar")
 
 
-def fixture_page(marker, label, *, after_android_reboot=False):
+def fixture_page(marker, label, *, reboot_prompts=None):
     # Each case fetches a fresh URL, rather than restoring a previous tab/DOM.
-    open_url(f"{PAGE}?case={label}", after_android_reboot=after_android_reboot)
+    open_url(f"{PAGE}?case={label}", reboot_prompts=reboot_prompts)
     request = f'"GET /fixture.html?case={label} HTTP/1.1" 200 '
     eventually(lambda: request in (OUT.parent / "http.txt").read_text(), f"fresh HTTP 200 for {label}")
     wait_nodes(lambda node: named(node, marker), marker)
@@ -424,10 +438,11 @@ def main():
     print(f"Android boot count increased from {count} to {boot_count()}.")
     press("KEYCODE_MENU")
     adb("reverse", "tcp:8000", "tcp:8000")
-    launch()
-    # Recover only the observed Quickstep (guest launcher) dialog after reboot.
-    first_run()
-    fixture_page(PASS, "12-after-android-reboot", after_android_reboot=True)
+    time.sleep(12)  # Give guest System UI time to settle after boot_completed.
+    reboot_prompts = set()
+    launch(reboot_prompts=reboot_prompts)
+    first_run(reboot_prompts=reboot_prompts)
+    fixture_page(PASS, "12-after-android-reboot", reboot_prompts=reboot_prompts)
     manage_page()
     wait_nodes(lambda n: named(n, FIXTURE), "fixture still installed after Android reboot")
     snapshot("13-reboot-extension-list", PKG)
