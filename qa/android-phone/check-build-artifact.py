@@ -14,12 +14,14 @@ FILES = {
     "kiwi-workflow-commit.txt",
     "build-args.gn",
     "android-gn-patch-sha256.txt",
+    "phone-menu-patch-sha256.txt",
     "depot-tools-commit.txt",
     "SHA256SUMS.txt",
 }
 APK_NAME = "kiwinext-x64-dev.apk"
 CHROMIUM = "aa8057651dc34373e52d0a0cefd7904a11b3e130"
 ANDROID_GN_PATCH = "f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7"
+PHONE_MENU_PATCH = "bf40538098849fa1fa653ee958a65869f1d60546c3887677e5c68a75b13726cb"
 DEPOT_TOOLS = "ac31fc680158b9ad57e4020e53943a6abd85fcd7"
 
 
@@ -45,7 +47,8 @@ def unpack(archive: Path, output: Path, archive_sha: str, build_sha: str) -> str
         print(f"Exact archive contains {z.getinfo(APK_NAME).file_size} APK bytes")
         expected = {"chromium-commit.txt": CHROMIUM, "depot-tools-commit.txt": DEPOT_TOOLS,
                     "kiwi-workflow-commit.txt": build_sha,
-                    "android-gn-patch-sha256.txt": ANDROID_GN_PATCH}
+                    "android-gn-patch-sha256.txt": ANDROID_GN_PATCH,
+                    "phone-menu-patch-sha256.txt": PHONE_MENU_PATCH}
         for name, sha in expected.items():
             if z.read(name) != f"{sha}\n".encode("ascii"):
                 raise ValueError(f"Provenance mismatch: {name}")

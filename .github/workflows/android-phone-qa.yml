@@ -20,10 +20,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      BUILD_RUN: '46161924158'
-      BUILD_SHA: '6a61261f453d36c457c3d7d5db743a5742b5bea8'
-      ARTIFACT_ID: '15272431576'
-      ARCHIVE_HASH: d5fd572493384da56f2f2fc4e07c1fae87c6d20ec1e00b6ae68ab746e484fb02
+      BUILD_RUN: '46184156517'
+      BUILD_SHA: 'd6908681bb06366d921805cf2520589b774e7621'
+      ARTIFACT_ID: '15280244440'
+      ARCHIVE_HASH: b0d1b95844f90451365f342ef47fd27ea0096d533fb225f0ab1ce92fc2a6eeae
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
