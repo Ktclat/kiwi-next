@@ -39,7 +39,7 @@ def ocr_nodes(png):
             words = label.split()
             for idx in range(len(rows) - len(words) + 1):
                 match = rows[idx:idx + len(words)]
-                if norm(" ".join(r["text"] for r in match)) != norm(label):
+                if label == "Developer mode" or norm(" ".join(r["text"] for r in match)) != norm(label):
                     continue
                 left = min(int(r["left"]) for r in match)
                 top = min(int(r["top"]) for r in match)
@@ -47,6 +47,20 @@ def ocr_nodes(png):
                 bottom = max(int(r["top"]) + int(r["height"]) for r in match)
                 yield ET.Element("node", {"text": label, "bounds": f"[{left},{top}][{right},{bottom}]",
                                           "source": "screenshot-ocr"})
+
+    # At 360 dp the screenshot renders Developer mode at <10px height;
+    # whole-frame OCR split or misread it. Verify the visible control on the
+    # observed 720x1280 phone layout, and tap the switch (not the tiny label).
+    if png[16:24] == b"\x00\x00\x02\xd0\x00\x00\x05\x00":
+        crop = subprocess.check_output(
+            ["convert", "png:-", "-crop", "130x40+590+162", "+repage", "-resize", "400%", "png:-"],
+            input=png, timeout=8)
+        words = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+                               input=crop, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               check=True, timeout=8).stdout.decode()
+        if "developermode" in re.sub(r"[^a-z]", "", words.casefold()):
+            yield ET.Element("node", {"text": "Developer mode", "bounds": "[692,174][712,187]",
+                                      "source": "screenshot-ocr"})
 
 
 def screen(png=None):
@@ -57,6 +71,10 @@ def screen(png=None):
         if png is None:
             png = adb("exec-out", "screencap", "-p")
         for visual in ocr_nodes(png):
+            if named(visual, "Developer mode") and not any(
+                (n.get("text") or "").startswith("chrome://extensions") for n in nodes
+            ):
+                continue
             if not any(named(existing, visual.get("text")) for existing in nodes):
                 nodes.append(visual)
     return raw, nodes
@@ -218,6 +236,20 @@ def menu_check():
     tap(affordance(menu, lambda n: True, "normal Chrome menu"))
     time.sleep(1)
     nodes = snapshot("04-menu", PKG)
+    for attempt in range(4):
+        manage = [n for n in nodes if named(n, "Manage extensions")]
+        if manage:
+            break
+        lists = [n for n in nodes if n.get("resource-id") == PKG + ":id/app_menu_list"
+                 and n.get("scrollable") == "true"]
+        if len(lists) != 1:
+            break
+        x0, y0, x1, y1 = map(int, re.findall(r"\d+", lists[0].get("bounds", "")))
+        x = str((x0 + x1) // 2)
+        adb("shell", "input", "swipe", x, str(y0 + (y1 - y0) * 4 // 5),
+            x, str(y0 + (y1 - y0) // 5), "420")
+        time.sleep(.8)
+        nodes = snapshot(f"04-menu-scroll-{attempt + 1}", PKG)
     manage = [n for n in nodes if named(n, "Manage extensions")]
     if not manage:
         press("KEYCODE_BACK")
