@@ -1,0 +1,57 @@
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java b/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
+index eb3e578..a6bdb72 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
+@@ -4797,26 +4797,32 @@ public class ChromeTabbedActivity extends ChromeActivity implements PreAttachInt
+                 mRecentlyClosedEntriesManager.openRecentlyClosedEntry(entry);
+                 RecordUserAction.record("MobileMenuRecentEntry");
+             }
+-        } else if (id == R.id.extensions_menu_menu_id) {
+-            ExtensionsToolbarCoordinator coordinator =
+-                    assumeNonNull(getToolbarManager()).getExtensionsToolbarCoordinator();
+-            assumeNonNull(coordinator);
+-            coordinator.showExtensionsMenu();
+-            RecordUserAction.record("MobileMenuExtensionsMenu");
+-        } else if (id == R.id.manage_extensions_menu_id) {
+-            LoadUrlParams params =
+-                    new LoadUrlParams(
+-                            UrlConstants.CHROME_EXTENSIONS_URL, PageTransition.AUTO_TOPLEVEL);
+-            getTabCreator(/* incognito= */ false)
+-                    .createNewTab(
+-                            params,
+-                            TabLaunchType.FROM_CHROME_UI,
+-                            getCurrentTabModel().isIncognito() ? null : currentTab);
+-            RecordUserAction.record("MobileMenuManageExtensions");
+-            Profile profile = mTabModelProfileSupplier.get();
+-            if (profile != null) {
+-                TrackerFactory.getTrackerForProfile(profile)
+-                        .notifyEvent(EventConstants.EXTENSIONS_ROW_IN_APP_MENU_CLICKED);
++        } else if (id == R.id.extensions_menu_menu_id || id == R.id.manage_extensions_menu_id) {
++            @Nullable ToolbarManager toolbarManager = getToolbarManager();
++            @Nullable ExtensionsToolbarCoordinator coordinator =
++                    id == R.id.extensions_menu_menu_id && toolbarManager != null
++                            ? toolbarManager.getExtensionsToolbarCoordinator()
++                            : null;
++            if (coordinator != null) {
++                coordinator.showExtensionsMenu();
++                RecordUserAction.record("MobileMenuExtensionsMenu");
++            } else {
++                // Phone layouts may offer the menu action without an extensions toolbar.
++                // Use the existing management page when the toolbar is unavailable.
++                LoadUrlParams params =
++                        new LoadUrlParams(
++                                UrlConstants.CHROME_EXTENSIONS_URL, PageTransition.AUTO_TOPLEVEL);
++                getTabCreator(/* incognito= */ false)
++                        .createNewTab(
++                                params,
++                                TabLaunchType.FROM_CHROME_UI,
++                                getCurrentTabModel().isIncognito() ? null : currentTab);
++                RecordUserAction.record("MobileMenuManageExtensions");
++                Profile profile = mTabModelProfileSupplier.get();
++                if (profile != null) {
++                    TrackerFactory.getTrackerForProfile(profile)
++                            .notifyEvent(EventConstants.EXTENSIONS_ROW_IN_APP_MENU_CLICKED);
++                }
+             }
+         } else if (id == R.id.extensions_webstore_menu_id) {
+             LoadUrlParams params =

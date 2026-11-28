@@ -220,7 +220,8 @@ def first_run():
 
 
 def fixture_page(marker, label):
-    open_url(PAGE)
+    # Each case fetches a fresh URL, rather than restoring a previous tab/DOM.
+    open_url(f"{PAGE}?case={label}")
     wait_nodes(lambda node: named(node, marker), marker)
     nodes = snapshot(label, PKG)
     assert any(named(node, marker) for node in nodes)
@@ -363,9 +364,19 @@ def main():
     fixture_page(WAIT, "10-disabled")
     manage_page()
     toggle_fixture()
+    snapshot("10b-reenabled-card", PKG)
+    fixture_page(PASS, "10c-reenabled-before-restart")
+    press("KEYCODE_HOME")
+    time.sleep(5)  # Let the normal background lifecycle flush state.
     adb("shell", "am", "force-stop", PKG)
     launch()
-    fixture_page(PASS, "11-after-app-restart")
+    try:
+        fixture_page(PASS, "11-after-app-restart")
+    except AssertionError:
+        snapshot("11b-after-app-restart-page", PKG)
+        manage_page()
+        snapshot("11c-after-app-restart-card", PKG)
+        raise
     count = boot_count()
     adb("reboot")
     eventually(lambda: adb("shell", "getprop", "sys.boot_completed").strip() == b"1" and

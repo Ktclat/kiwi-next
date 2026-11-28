@@ -1,4 +1,4 @@
-name: Kiwi Android cached APK and verification
+name: Kiwi Android cached APK with phone extensions menu fix
 
 on:
   push:
@@ -9,6 +9,7 @@ on:
       - 'tools/check_apk_signer.py'
       - 'tests/test_check_apk_signer.py'
       - 'patches/chromium-572931511-android-gn.patch'
+      - 'patches/chromium-phone-extensions-menu.patch'
 
 permissions:
   contents: read
@@ -22,6 +23,7 @@ env:
   DEPOT_TOOLS_UPDATE: '0'
   DEPOT_TOOLS_REVISION: ac31fc680158b9ad57e4020e53943a6abd85fcd7
   ANDROID_GN_PATCH_SHA256: 'f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7'
+  PHONE_MENU_PATCH_SHA256: 'bf40538098849fa1fa653ee958a65869f1d60546c3887677e5c68a75b13726cb'
   ORIGINAL_CACHE: kiwi-apk-extended-v1-46137503207-1
   CHAIN_CACHE: kiwi-apk-extended-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -120,9 +122,15 @@ jobs:
           printf '%s  %s\n' "$ANDROID_GN_PATCH_SHA256" "$patch" | sha256sum --check
           git apply --check --verbose "$patch"
           git apply "$patch"
+          menu_patch="$GITHUB_WORKSPACE/patches/chromium-phone-extensions-menu.patch"
+          activity="chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java"
+          [[ "$(git hash-object "$activity")" == eb3e5785daad6ea265e0497a8c918af330c398c9 ]]
+          printf '%s  %s\n' "$PHONE_MENU_PATCH_SHA256" "$menu_patch" | sha256sum --check
+          git apply --check --verbose "$menu_patch"
+          git apply "$menu_patch"
           git diff --check
           git diff --name-only | diff -u <(printf '%s\n' \
-            chrome/browser/offline_pages/BUILD.gn chrome/browser/webapps/BUILD.gn) -
+            "$activity" chrome/browser/offline_pages/BUILD.gn chrome/browser/webapps/BUILD.gn) -
           gn gen out/kiwinext-x64 --fail-on-unused-args
           for target in //chrome/browser/offline_pages:impl //chrome/browser/webapps:android_impl; do
             gn desc out/kiwinext-x64 "$target" deps | grep -E '^[[:space:]]*//components/paint_preview/buildflags(:buildflags)?([[:space:]]|$)'
@@ -286,6 +294,7 @@ jobs:
           cp out/kiwinext-x64/args.gn "$stage/build-args.gn"
           printf '%s\n' "$DEPOT_TOOLS_REVISION" > "$stage/depot-tools-commit.txt"
           printf '%s\n' "$ANDROID_GN_PATCH_SHA256" > "$stage/android-gn-patch-sha256.txt"
+          printf '%s\n' "$PHONE_MENU_PATCH_SHA256" > "$stage/phone-menu-patch-sha256.txt"
           (cd "$stage" && sha256sum kiwinext-x64-dev.apk > SHA256SUMS.txt)
       - name: Upload verified engineering APK for emulator testing only
         if: steps.build.outputs.outcome == 'apk' && steps.verify.outcome == 'success'
