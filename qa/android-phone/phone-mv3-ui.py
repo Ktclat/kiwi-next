@@ -1,0 +1,259 @@
+"""Drive Kiwi only through observed Android UI nodes; stop where evidence is missing."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+ADB = [os.environ["ANDROID_HOME"] + "/platform-tools/adb", "-s", os.environ["KIWI_QA_SERIAL"]]
+OUT = Path(os.environ["EVIDENCE_DIRECTORY"]) / "ui"
+PKG = os.environ["KIWI_PACKAGE"]
+DOCS = {"com.android.documentsui", "com.google.android.documentsui"}
+PAGE = "http://127.0.0.1:8000/fixture.html"
+FIXTURE = "Kiwi Next local extension smoke"
+WAIT = "WAITING: extension has not run"
+PASS = "PASS: MV3 content script ran"
+WINDOW = "/sdcard/kiwi-qa-window.xml"
+
+
+def adb(*args, limit=25):
+    return subprocess.check_output(ADB + list(args), timeout=limit)
+
+
+def screen():
+    adb("shell", "uiautomator", "dump", WINDOW, limit=12)
+    raw = adb("exec-out", "cat", WINDOW)
+    return raw, list(ET.fromstring(raw).iter("node"))
+
+
+def foreground():
+    lines = adb("shell", "dumpsys", "activity", "activities").decode()
+    return set(re.findall(r"(?:topResumedActivity|mResumedActivity)[^\n]*?\bu\d+ ([\w.]+)/", lines))
+
+
+def snapshot(label, expected=None):
+    before = foreground()
+    png = adb("exec-out", "screencap", "-p")
+    (OUT / f"{label}.png").write_bytes(png)
+    (OUT / f"{label}.foreground.txt").write_text("\n".join(sorted(before)) + "\n")
+    raw, nodes = screen()
+    (OUT / f"{label}.xml").write_bytes(raw)
+    if expected is not None and (before != {expected} or foreground() != {expected}):
+        raise AssertionError(f"Unexpected foreground for {label}: {before}")
+    return nodes
+
+
+def eventually(probe, description, limit=35):
+    until = time.monotonic() + limit
+    while time.monotonic() < until:
+        try:
+            result = probe()
+            if result:
+                return result
+        except (ET.ParseError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(1)
+    raise AssertionError(f"Couldn't observe {description}")
+
+
+def norm(text):
+    return (text or "").strip().casefold()
+
+
+def named(node, *options):
+    wanted = {norm(option) for option in options}
+    return any(norm(node.get(key)) in wanted for key in ("text", "content-desc"))
+
+
+def affordance(nodes, predicate, description):
+    matches = [node for node in nodes if predicate(node)]
+    # WebView accessibility may expose the label in a child as well.
+    keyed = {node.get("bounds"): node for node in matches if node.get("bounds")}
+    if len(keyed) != 1:
+        raise AssertionError(f"Expected one visible {description}; got {len(keyed)}")
+    return next(iter(keyed.values()))
+
+
+def tap(node):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds", "")))
+    if x1 >= x2 or y1 >= y2:
+        raise AssertionError("Control has no visible bounds")
+    adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+
+
+def wait_nodes(predicate, note):
+    return eventually(lambda: [node for node in screen()[1] if predicate(node)], note)
+
+
+def url_field(node):
+    return node.get("resource-id", "").endswith(("/url_bar", "/search_box_text"))
+
+
+def press(key):
+    adb("shell", "input", "keyevent", key)
+
+
+def open_url(url):
+    controls = wait_nodes(url_field, "Kiwi address bar")
+    tap(affordance(controls, url_field, "address bar"))
+    adb("shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+    adb("shell", "input", "text", url)
+    press("KEYCODE_ENTER")
+
+
+def launch():
+    result = adb("shell", "cmd", "package", "resolve-activity", "--brief",
+                 "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", PKG).decode().strip()
+    component = result.splitlines()[-1]
+    if not re.fullmatch(re.escape(PKG) + r"/[.\w]+", component):
+        raise AssertionError(f"Not a Kiwi launcher component: {component}")
+    adb("shell", "am", "start", "-W", "-n", component)
+    eventually(lambda: foreground() == {PKG}, "Kiwi foreground")
+
+
+def first_run():
+    deadline = time.monotonic() + 85
+    while time.monotonic() < deadline:
+        if foreground() != {PKG}:
+            raise AssertionError("Kiwi left foreground on initial launch")
+        _, nodes = screen()
+        if any(url_field(node) for node in nodes):
+            return
+        buttons = [node for node in nodes if node.get("package") == PKG and node.get("clickable") == "true"
+                   and named(node, "Use without an account", "Continue without an account", "No thanks",
+                             "Accept & continue", "Got it", "Not now")]
+        if len({node.get("bounds") for node in buttons}) == 1:
+            tap(buttons[0])
+        time.sleep(2)
+    raise AssertionError("First-run UI blocked access to address bar")
+
+
+def fixture_page(marker, label):
+    open_url(PAGE)
+    wait_nodes(lambda node: named(node, marker), marker)
+    nodes = snapshot(label, PKG)
+    assert any(named(node, marker) for node in nodes)
+    print(f"{label}: {marker}")
+
+
+def manage_page():
+    open_url("chrome://extensions")
+    return wait_nodes(lambda node: named(node, "Developer mode"), "Developer mode on extensions page")
+
+
+def picker():
+    active = eventually(lambda: foreground() & DOCS, "system DocumentsUI folder picker")
+    if len(active) != 1:
+        raise AssertionError("Ambiguous Android picker foreground")
+    package = next(iter(active))
+    nodes = snapshot("06-picker-open", package)
+    if not any(named(n, "KiwiMv3Fixture") for n in nodes):
+        roots = [n for n in nodes if named(n, "Show roots", "Open navigation drawer")]
+        if roots:
+            tap(affordance(roots, lambda n: True, "document roots control"))
+            downloads = wait_nodes(lambda n: named(n, "Downloads", "Download"), "Downloads root")
+            tap(affordance(downloads, lambda n: True, "Downloads root"))
+    directory = wait_nodes(lambda n: named(n, "KiwiMv3Fixture"), "fixture folder under Downloads")
+    tap(affordance(directory, lambda n: True, "fixture folder"))
+    wait_nodes(lambda n: named(n, "manifest.json"), "manifest inside opened fixture folder")
+    nodes = snapshot("07-selected-fixture-folder", package)
+    tap(affordance(nodes, lambda n: named(n, "Use this folder", "Select this folder"), "folder confirmation"))
+    time.sleep(2)
+    if foreground() == {package}:
+        nodes = screen()[1]
+        tap(affordance(nodes, lambda n: named(n, "Allow"), "Android picker permission"))
+    eventually(lambda: foreground() == {PKG}, "return from picker to Kiwi")
+
+
+def menu_check():
+    nodes = screen()[1]
+    menu = [n for n in nodes if n.get("resource-id", "").endswith("/menu_button")
+            or named(n, "More options")]
+    if not menu:
+        print("Normal menu: control not observed")
+        return False
+    tap(affordance(menu, lambda n: True, "normal Chrome menu"))
+    time.sleep(1)
+    nodes = snapshot("04-menu", PKG)
+    manage = [n for n in nodes if named(n, "Manage extensions")]
+    if not manage:
+        press("KEYCODE_BACK")
+        print("Normal menu: Manage extensions not observed")
+        return False
+    tap(affordance(manage, lambda n: True, "Manage extensions menu item"))
+    wait_nodes(lambda n: named(n, "Developer mode"), "extensions management through regular menu")
+    snapshot("04b-menu-management", PKG)
+    print("Normal menu opened extension management")
+    return True
+
+
+def toggle_fixture():
+    _, nodes = screen()
+    assert any(named(n, FIXTURE) for n in nodes)
+    candidates = [n for n in nodes if FIXTURE.casefold() in norm(n.get("content-desc")) and
+                  any(x in norm(n.get("content-desc")) for x in ("enable", "disable"))]
+    if not candidates:
+        candidates = [n for n in nodes if n.get("checkable") == "true" and
+                      not named(n, "Developer mode") and n.get("enabled") == "true"]
+    tap(affordance(candidates, lambda n: True, "fixture-only extension toggle"))
+
+
+def boot_count():
+    value = adb("shell", "settings", "get", "global", "boot_count").strip()
+    if not value.isdigit():
+        raise AssertionError("Cannot verify Android boot count")
+    return int(value)
+
+
+def main():
+    launch()
+    snapshot("01-first-launch", PKG)
+    first_run()
+    snapshot("02-browser-ready", PKG)
+    fixture_page(WAIT, "03-baseline")
+    menu_visible = menu_check()
+    if not menu_visible:
+        manage_page()
+    nodes = snapshot("05-extension-management", PKG)
+    load = lambda n: named(n, "Load unpacked")
+    if not any(load(n) for n in nodes):
+        tap(affordance(nodes, lambda n: named(n, "Developer mode"), "Developer mode"))
+    tap(affordance(wait_nodes(load, "Load unpacked"), lambda n: True, "Load unpacked"))
+    picker()
+    wait_nodes(lambda n: named(n, FIXTURE), "installed fixture listed in extensions")
+    snapshot("08-fixture-installed", PKG)
+    fixture_page(PASS, "09-enabled")
+    manage_page()
+    toggle_fixture()
+    fixture_page(WAIT, "10-disabled")
+    manage_page()
+    toggle_fixture()
+    adb("shell", "am", "force-stop", PKG)
+    launch()
+    fixture_page(PASS, "11-after-app-restart")
+    count = boot_count()
+    adb("reboot")
+    eventually(lambda: adb("shell", "getprop", "sys.boot_completed").strip() == b"1" and
+               boot_count() > count and adb("shell", "pm", "path", "android"), "full Android reboot", 300)
+    press("KEYCODE_MENU")
+    adb("reverse", "tcp:8000", "tcp:8000")
+    launch()
+    manage_page()
+    wait_nodes(lambda n: named(n, FIXTURE), "fixture still installed after Android reboot")
+    snapshot("12-reboot-extension-list", PKG)
+    fixture_page(PASS, "13-after-android-reboot")
+    print("Local MV3 load, disable and persistence passed.")
+    if not menu_visible:
+        raise AssertionError("Local MV3 worked but normal extension management navigation did not pass.")
+
+
+try:
+    if __name__ == "__main__":
+        main()
+except Exception:
+    try:
+        snapshot("99-blocked")
+    except Exception:
+        pass
+    raise

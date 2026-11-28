@@ -1,0 +1,95 @@
+name: Kiwi x86_64 phone extension QA
+on:
+  push:
+    branches: [test/android-checkpoint]
+    paths:
+      - '.github/workflows/android-phone-qa.yml'
+      - 'qa/android-phone/**'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: kiwi-android-phone-qa
+  cancel-in-progress: false
+
+jobs:
+  phone:
+    if: github.repository == 'Ktclat/kiwi-next'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BUILD_RUN: '46161924158'
+      BUILD_SHA: '6a61261f453d36c457c3d7d5db743a5742b5bea8'
+      ARTIFACT_ID: '15272431576'
+      ARCHIVE_HASH: d5fd572493384da56f2f2fc4e07c1fae87c6d20ec1e00b6ae68ab746e484fb02
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Read and verify the exact completed build artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/phone-evidence"
+          printf 'EVIDENCE_DIRECTORY=%s\n' "$RUNNER_TEMP/phone-evidence" >> "$GITHUB_ENV"
+          endpoint="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          gh_api() {
+            curl --fail --silent --show-error --retry 2 --max-time 180 --location \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$@"
+          }
+          gh_api "$endpoint" > "$RUNNER_TEMP/phone-evidence/build-artifact.json"
+          jq -e --arg id "$ARTIFACT_ID" --arg run "$BUILD_RUN" --arg sha "$BUILD_SHA" \
+            --arg digest "sha256:$ARCHIVE_HASH" '
+              (.id | tostring) == $id and (.workflow_run.id | tostring) == $run and
+              .workflow_run.repository_id == .workflow_run.head_repository_id and
+              .workflow_run.head_sha == $sha and .workflow_run.head_branch == "test/android-checkpoint" and
+              .name == "x64-engine-feasibility-only" and .expired == false and .digest == $digest
+            ' "$RUNNER_TEMP/phone-evidence/build-artifact.json" >/dev/null
+          gh_api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .conclusion == "success"' >/dev/null
+          gh_api --output "$RUNNER_TEMP/build-artifact.zip" "$endpoint/zip"
+          python3 qa/android-phone/check-build-artifact.py "$RUNNER_TEMP/build-artifact.zip" \
+            "$RUNNER_TEMP/verified-build" "$ARCHIVE_HASH" "$BUILD_SHA" |
+            tee "$RUNNER_TEMP/phone-evidence/apk-sha256.txt"
+      - name: Boot a 360 dp Android phone and exercise the actual Kiwi UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="$RUNNER_TEMP/kiwi-qa-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          source qa/android-phone/device-evidence.sh
+          trap collect_and_stop EXIT
+          setup_device
+          apk="$RUNNER_TEMP/verified-build/kiwinext-x64-dev.apk"
+          sdk_tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$sdk_tools/aapt" dump badging "$apk" > "$EVIDENCE_DIRECTORY/apk-badging.txt"
+          grep -F "package: name='$KIWI_PACKAGE' versionCode='812709279' versionName='158.0.8127.92'" "$EVIDENCE_DIRECTORY/apk-badging.txt"
+          test "$(grep '^native-code:' "$EVIDENCE_DIRECTORY/apk-badging.txt")" = "native-code: 'x86_64'"
+          LC_ALL=C "$sdk_tools/apksigner" verify --verbose --print-certs "$apk" 2>&1 |
+            tee "$EVIDENCE_DIRECTORY/apk-signature.txt"
+          python3 tools/check_apk_signer.py "$EVIDENCE_DIRECTORY/apk-signature.txt"
+          adb install "$apk" | tee "$EVIDENCE_DIRECTORY/install.txt"
+          adb shell pm path "$KIWI_PACKAGE"
+          python3 -u -m http.server 8000 --bind 127.0.0.1 --directory fixtures >"$EVIDENCE_DIRECTORY/http.txt" 2>&1 &
+          server_pid=$!
+          for i in {1..10}; do
+            curl -fsS http://127.0.0.1:8000/fixture.html >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8000/fixture.html >/dev/null
+          adb reverse tcp:8000 tcp:8000
+          adb shell mkdir -p /sdcard/Download/KiwiMv3Fixture
+          for file in fixtures/mv3-localhost/*; do adb push "$file" /sdcard/Download/KiwiMv3Fixture/; done
+          python3 -u qa/android-phone/phone-mv3-ui.py | tee "$EVIDENCE_DIRECTORY/ui-steps.txt"
+      - name: Upload device evidence even if a UI checkpoint fails
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kiwi-x64-phone-qa-evidence
+          path: ${{ runner.temp }}/phone-evidence/
+          if-no-files-found: error
+          retention-days: 7
