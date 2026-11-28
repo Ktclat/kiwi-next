@@ -165,8 +165,36 @@ def press(key):
     adb("shell", "input", "keyevent", key)
 
 
-def open_url(url):
-    controls = wait_nodes(url_field, "Kiwi address bar")
+def open_url(url, *, after_android_reboot=False):
+    canceled_default_prompt = False
+
+    def address_bar():
+        nonlocal canceled_default_prompt
+        _, nodes = screen()
+        permission_ui = "com.android.permissioncontroller"
+        if after_android_reboot and not canceled_default_prompt and any(
+            n.get("package") == permission_ui
+            and n.get("resource-id") == permission_ui + ":id/title"
+            and named(n, "Set Chromium as your default browser app?")
+            for n in nodes
+        ):
+            # On the disposable API 35 phone, leave its default unchanged.
+            cancel = affordance(
+                nodes,
+                lambda n: n.get("package") == permission_ui
+                and n.get("resource-id") == "android:id/button2"
+                and named(n, "Cancel"),
+                "Android default-browser prompt Cancel",
+            )
+            snapshot("12a-default-browser-prompt")
+            tap(cancel)
+            canceled_default_prompt = True
+            return []
+        if foreground() != {PKG}:
+            return []
+        return [n for n in nodes if url_field(n) and n.get("package") == PKG]
+
+    controls = eventually(address_bar, "Kiwi address bar")
     tap(affordance(controls, url_field, "address bar"))
     adb("shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
     adb("shell", "input", "text", url)
@@ -228,9 +256,11 @@ def first_run():
     raise AssertionError("First-run UI blocked access to address bar")
 
 
-def fixture_page(marker, label):
+def fixture_page(marker, label, *, after_android_reboot=False):
     # Each case fetches a fresh URL, rather than restoring a previous tab/DOM.
-    open_url(f"{PAGE}?case={label}")
+    open_url(f"{PAGE}?case={label}", after_android_reboot=after_android_reboot)
+    request = f'"GET /fixture.html?case={label} HTTP/1.1" 200 '
+    eventually(lambda: request in (OUT.parent / "http.txt").read_text(), f"fresh HTTP 200 for {label}")
     wait_nodes(lambda node: named(node, marker), marker)
     nodes = snapshot(label, PKG)
     assert any(named(node, marker) for node in nodes)
@@ -397,7 +427,7 @@ def main():
     launch()
     # Recover only the observed Quickstep (guest launcher) dialog after reboot.
     first_run()
-    fixture_page(PASS, "12-after-android-reboot")
+    fixture_page(PASS, "12-after-android-reboot", after_android_reboot=True)
     manage_page()
     wait_nodes(lambda n: named(n, FIXTURE), "fixture still installed after Android reboot")
     snapshot("13-reboot-extension-list", PKG)
