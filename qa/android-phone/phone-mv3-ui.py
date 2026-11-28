@@ -123,6 +123,11 @@ def first_run():
         buttons = [node for node in nodes if node.get("package") == PKG and node.get("clickable") == "true"
                    and named(node, "Use without an account", "Continue without an account", "No thanks",
                              "Accept & continue", "Got it", "Not now")]
+        if not buttons and any(named(node, "Welcome to Chrome") for node in nodes):
+            # Observed on the exact Chromium build on the isolated API 35 AVD.
+            buttons = [node for node in nodes if node.get("package") == PKG and node.get("clickable") == "true"
+                       and node.get("resource-id") == PKG + ":id/signin_fre_continue_button"
+                       and named(node, "Continue")]
         if len({node.get("bounds") for node in buttons}) == 1:
             tap(buttons[0])
         time.sleep(2)
@@ -207,6 +212,8 @@ def boot_count():
 
 
 def main():
+    # All test pages use adb reverse; no account, telemetry or internet is needed.
+    adb("shell", "cmd", "connectivity", "airplane-mode", "enable")
     launch()
     snapshot("01-first-launch", PKG)
     first_run()
@@ -253,7 +260,11 @@ try:
         main()
 except Exception:
     try:
-        snapshot("99-blocked")
+        nodes = snapshot("99-blocked")
+        for node in nodes:
+            values = [node.get(key, "") for key in ("package", "resource-id", "text", "content-desc")]
+            if any(values[1:]):
+                print("Blocked UI:", values)
     except Exception:
         pass
     raise
