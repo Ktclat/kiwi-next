@@ -221,16 +221,28 @@ def picker():
     if len(active) != 1:
         raise AssertionError("Ambiguous Android picker foreground")
     package = next(iter(active))
+    wait_nodes(lambda n: n.get("package") == package and n.get("resource-id") == "android:id/button1",
+               "rendered DocumentsUI folder picker")
     nodes = snapshot("06-picker-open", package)
     if not any(named(n, "KiwiMv3Fixture") for n in nodes):
-        roots = [n for n in nodes if named(n, "Show roots", "Open navigation drawer")]
-        if roots:
-            tap(affordance(roots, lambda n: True, "document roots control"))
-            downloads = wait_nodes(lambda n: named(n, "Downloads", "Download"), "Downloads root")
-            tap(affordance(downloads, lambda n: True, "Downloads root"))
+        # Actual AOSP DocumentsUI starts at the internal storage root; its
+        # Download directory exists as a visible grid item (not drawer root).
+        local_download = [n for n in nodes if n.get("package") == package
+                          and n.get("resource-id") == "android:id/title" and named(n, "Download")]
+        if local_download:
+            tap(affordance(local_download, lambda n: True, "internal Download folder"))
+        else:
+            roots = [n for n in nodes if named(n, "Show roots", "Open navigation drawer")]
+            if roots:
+                tap(affordance(roots, lambda n: True, "document roots control"))
+                downloads = wait_nodes(lambda n: named(n, "Downloads", "Download"), "Downloads root")
+                tap(affordance(downloads, lambda n: True, "Downloads root"))
     directory = wait_nodes(lambda n: named(n, "KiwiMv3Fixture"), "fixture folder under Downloads")
     tap(affordance(directory, lambda n: True, "fixture folder"))
-    wait_nodes(lambda n: named(n, "manifest.json"), "manifest inside opened fixture folder")
+    wait_nodes(lambda n: named(n, "manifest.json", "KiwiMv3Fixture")
+               and n.get("package") == package and (
+                   named(n, "manifest.json") or n.get("resource-id", "").endswith("/breadcrumb_text")
+               ), "opened fixture folder")
     nodes = snapshot("07-selected-fixture-folder", package)
     tap(affordance(nodes, lambda n: named(n, "Use this folder", "Select this folder"), "folder confirmation"))
     time.sleep(2)
@@ -252,7 +264,8 @@ def menu_check():
     nodes = snapshot("04-menu", PKG)
     for attempt in range(4):
         manage = [n for n in nodes if named(n, "Manage extensions")]
-        if manage:
+        entry = [n for n in nodes if named(n, "Open extensions menu")]
+        if manage or entry:
             break
         lists = [n for n in nodes if n.get("resource-id") == PKG + ":id/app_menu_list"
                  and n.get("scrollable") == "true"]
@@ -266,9 +279,22 @@ def menu_check():
         nodes = snapshot(f"04-menu-scroll-{attempt + 1}", PKG)
     manage = [n for n in nodes if named(n, "Manage extensions")]
     if not manage:
-        press("KEYCODE_BACK")
-        print("Normal menu: Manage extensions not observed")
-        return False
+        entry = [n for n in nodes if named(n, "Open extensions menu")]
+        if entry:
+            print("Normal menu includes the Open extensions menu entry; checking its destination.")
+            tap(affordance(entry, lambda n: True, "Open extensions menu"))
+            time.sleep(2)
+            nodes = snapshot("04c-native-extension-popup", PKG)
+            manage = [n for n in nodes if named(n, "Manage extensions")]
+            if not manage and any(named(n, "Developer mode") for n in nodes):
+                print("Normal menu directly opened extension management.")
+                return True
+        if not manage:
+            if any(n.get("resource-id", "").endswith(("/app_menu_list", "/extensions_menu"))
+                   for n in nodes):
+                press("KEYCODE_BACK")
+            print("Normal menu: Manage extensions destination not observed")
+            return False
     tap(affordance(manage, lambda n: True, "Manage extensions menu item"))
     wait_nodes(lambda n: named(n, "Developer mode"), "extensions management through regular menu")
     snapshot("04b-menu-management", PKG)
