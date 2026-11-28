@@ -233,6 +233,7 @@ def launch(*, reboot_prompts=None):
 
 def first_run(*, reboot_prompts=None):
     recovered_launcher = False
+    foreground_lost_at = None
     deadline = time.monotonic() + 85
     while time.monotonic() < deadline:
         _, nodes = screen()
@@ -240,7 +241,17 @@ def first_run(*, reboot_prompts=None):
             time.sleep(2)
             continue
         if foreground() != {PKG}:
-            raise AssertionError("Kiwi left foreground before its address bar was ready")
+            # Foreground can change between the UiAutomator dump and dumpsys.
+            # Allow a short observed role-prompt transition only after reboot.
+            if reboot_prompts is None:
+                raise AssertionError("Kiwi left foreground before its address bar was ready")
+            if foreground_lost_at is None:
+                foreground_lost_at = time.monotonic()
+            if time.monotonic() - foreground_lost_at >= 15:
+                raise AssertionError("Kiwi did not recover foreground after Android reboot")
+            time.sleep(1)
+            continue
+        foreground_lost_at = None
         if not recovered_launcher and any(
             node.get("resource-id") == "android:id/alertTitle" and named(node, "Quickstep isn't responding")
             for node in nodes
