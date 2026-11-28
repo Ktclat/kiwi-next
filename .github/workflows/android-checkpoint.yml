@@ -1,9 +1,14 @@
-name: Kiwi Android cached APK signing investigation
+name: Kiwi Android cached APK and verification
 
 on:
   push:
     branches: [test/android-checkpoint]
-    paths: ['.github/workflows/android-checkpoint.yml', 'tools/compare_ninja_progress.py', 'tools/check_apk_signer.py', 'tests/test_check_apk_signer.py']
+    paths:
+      - '.github/workflows/android-checkpoint.yml'
+      - 'tools/compare_ninja_progress.py'
+      - 'tools/check_apk_signer.py'
+      - 'tests/test_check_apk_signer.py'
+      - 'patches/chromium-572931511-android-gn.patch'
 
 permissions:
   contents: read
@@ -16,6 +21,7 @@ concurrency:
 env:
   DEPOT_TOOLS_UPDATE: '0'
   DEPOT_TOOLS_REVISION: ac31fc680158b9ad57e4020e53943a6abd85fcd7
+  ANDROID_GN_PATCH_SHA256: 'f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7'
   ORIGINAL_CACHE: kiwi-apk-extended-v1-46137503207-1
   CHAIN_CACHE: kiwi-apk-extended-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -107,7 +113,20 @@ jobs:
           use_clang_modules = false
           cc_wrapper = "/usr/bin/ccache"
           GN_ARGS
+          # Chromium 66e768e75d7e6cb6f649b19b3b9006a5c75c169b, bug 572931511.
+          # Backport only the two GN edges; this job does not use Siso.
+          # Keep the clean checkout verification above, before any patch.
+          patch="$GITHUB_WORKSPACE/patches/chromium-572931511-android-gn.patch"
+          printf '%s  %s\n' "$ANDROID_GN_PATCH_SHA256" "$patch" | sha256sum --check
+          git apply --check --verbose "$patch"
+          git apply "$patch"
+          git diff --check
+          git diff --name-only | diff -u <(printf '%s\n' \
+            chrome/browser/offline_pages/BUILD.gn chrome/browser/webapps/BUILD.gn) -
           gn gen out/kiwinext-x64 --fail-on-unused-args
+          for target in //chrome/browser/offline_pages:impl //chrome/browser/webapps:android_impl; do
+            gn desc out/kiwinext-x64 "$target" deps | grep -E '^[[:space:]]*//components/paint_preview/buildflags(:buildflags)?([[:space:]]|$)'
+          done
       - name: Check the actual pinned build's engineering keystore before compiling
         shell: bash
         env:
@@ -159,6 +178,19 @@ jobs:
           /usr/bin/ccache --zero-stats
           log="$RUNNER_TEMP/kiwi-ccache-build.log"
           start=$SECONDS
+          # A clean output tree must now generate the header as a dependency of
+          # both object files. Check the actual affected objects before the APK.
+          generated=gen/components/paint_preview/buildflags/buildflags.h
+          offline=obj/chrome/browser/offline_pages/impl/offline_page_utils_android.o
+          webapps=obj/chrome/browser/webapps/android_impl/webapps_client_android.o
+          test ! -e "$out/$generated"
+          timeout --signal=INT --kill-after=30s 15m autoninja -C "$out" "$offline" "$webapps" > "$log" 2>&1 || {
+            tail -n 80 "$log"
+            exit 1
+          }
+          tail -n 12 "$log"
+          for built in "$generated" "$offline" "$webapps"; do test -s "$out/$built"; done
+          echo 'Compiled both Chromium Android objects from clean output with the generated header present.'
           (
             sleeper=
             trap 'if [[ -n "$sleeper" ]]; then kill "$sleeper" 2>/dev/null || true; fi; exit 0' TERM
@@ -175,7 +207,7 @@ jobs:
           reporter=$!
           trap 'kill "$reporter" 2>/dev/null || true' EXIT
           rc=0
-          timeout --signal=INT --kill-after=30s 300m autoninja -C "$out" chrome_public_apk > "$log" 2>&1 || rc=$?
+          timeout --signal=INT --kill-after=30s 285m autoninja -C "$out" chrome_public_apk > "$log" 2>&1 || rc=$?
           elapsed=$((SECONDS-start))
           kill "$reporter" 2>/dev/null || true
           wait "$reporter" 2>/dev/null || true
@@ -253,6 +285,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > "$stage/kiwi-workflow-commit.txt"
           cp out/kiwinext-x64/args.gn "$stage/build-args.gn"
           printf '%s\n' "$DEPOT_TOOLS_REVISION" > "$stage/depot-tools-commit.txt"
+          printf '%s\n' "$ANDROID_GN_PATCH_SHA256" > "$stage/android-gn-patch-sha256.txt"
           (cd "$stage" && sha256sum kiwinext-x64-dev.apk > SHA256SUMS.txt)
       - name: Upload verified engineering APK for emulator testing only
         if: steps.build.outputs.outcome == 'apk' && steps.verify.outcome == 'success'
