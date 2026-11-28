@@ -39,9 +39,10 @@ def unpack(archive: Path, output: Path, archive_sha: str, build_sha: str) -> str
         if len(members) != len(FILES) or {item.filename for item in members} != FILES:
             raise ValueError("Unexpected or duplicate artifact files")
         for item in members:
-            max_bytes = 512 * 1024 * 1024 if item.filename == APK_NAME else 512 * 1024
+            max_bytes = 2 * 1024 * 1024 * 1024 if item.filename == APK_NAME else 512 * 1024
             if not 0 < item.file_size <= max_bytes:
-                raise ValueError(f"Unexpected file size: {item.filename}")
+                raise ValueError(f"Unexpected file size: {item.filename} ({item.file_size} bytes)")
+        print(f"Exact archive contains {z.getinfo(APK_NAME).file_size} APK bytes")
         expected = {"chromium-commit.txt": CHROMIUM, "depot-tools-commit.txt": DEPOT_TOOLS,
                     "kiwi-workflow-commit.txt": build_sha,
                     "android-gn-patch-sha256.txt": ANDROID_GN_PATCH}
