@@ -19,6 +19,8 @@ env:
   DEPOT_TOOLS_UPDATE: '0'
   DEPOT_TOOLS_REVISION: ac31fc680158b9ad57e4020e53943a6abd85fcd7
   ANDROID_GN_PATCH_SHA256: 'f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7'
+  ARM64_PHASE: cache-probe
+  ARM64_SEED_CACHE: kiwi-arm64-engine-v1-46173216255-1
   CHAIN_CACHE: kiwi-arm64-engine-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
@@ -141,7 +143,84 @@ jobs:
             echo "::error::The verified upstream engineering keystore differs from the expected certificate"
             exit 1
           fi
+      - name: Restore the exact ARM64 checkpoint for a bounded reuse probe
+        if: env.ARM64_PHASE == 'cache-probe'
+        id: seed
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/kiwi-arm64-checkpoint
+          key: ${{ env.ARM64_SEED_CACHE }}
+          fail-on-cache-miss: true
+      - name: Measure reuse across the previous ARM64 compile
+        if: env.ARM64_PHASE == 'cache-probe' && steps.seed.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          out=out/kiwinext-arm64
+          seed="$RUNNER_TEMP/kiwi-arm64-checkpoint"
+          (cd "$seed" && sha256sum --check SHA256SUMS)
+          # Only ccache entries are replayed; the old Ninja log only selects sample targets.
+          # A different runner image is reported, not treated as an actual compiler hit.
+          {
+            printf '%s\n' "$(pwd -P)" "${ImageVersion:?}" "$(git rev-parse HEAD)" "$DEPOT_TOOLS_REVISION" "$(sha256sum "$out/args.gn")" "$ANDROID_GN_PATCH_SHA256"
+            /usr/bin/ccache --version
+          } > "$RUNNER_TEMP/current-arm64-inputs.txt"
+          printf 'Current runner image: %s; checkpoint image: %s\n' "$ImageVersion" "$(sed -n '2p' "$seed/inputs.txt")"
+          diff -u <(sed '2d' "$seed/inputs.txt") <(sed '2d' "$RUNNER_TEMP/current-arm64-inputs.txt")
+          export CCACHE_DIR="$RUNNER_TEMP/kiwi-arm64-ccache"
+          export CCACHE_COMPILERCHECK=content CCACHE_CONFIGPATH=/dev/null
+          export CCACHE_READONLY=1
+          mkdir "$CCACHE_DIR"
+          zstd -qdc "$seed/ccache.tar.zst" | tar -xf - -C "$CCACHE_DIR" --no-same-owner
+          ninja -C "$out" -t targets all > "$RUNNER_TEMP/arm64-current-targets.txt"
+          python3 - "$seed/seed.ninja_log" "$RUNNER_TEMP/arm64-current-targets.txt" > "$RUNNER_TEMP/arm64-probe-targets.txt" <<'PYTHON'
+          import re
+          import sys
+          from pathlib import Path
+
+          log, target_list = map(Path, sys.argv[1:])
+          known = {line.partition(": ")[0] for line in target_list.read_text().splitlines()}
+          candidates = {}
+          for line in log.read_text().splitlines()[1:]:
+              fields = line.split("\t")
+              if len(fields) != 5:
+                  continue
+              output = fields[3]
+              if re.fullmatch(r"obj/[A-Za-z0-9_./+-]+\.o", output) and output in known:
+                  candidates[output] = int(fields[1])
+          ordered = sorted(candidates, key=lambda name: (candidates[name], name))
+          if len(ordered) < 1000:
+              raise SystemExit("Too few previous objects match current ARM64 Ninja targets")
+          print(f"Prior checkpoint contains {len(ordered)} matching object outputs.", file=sys.stderr)
+          for index in range(4):
+              chunk = ordered[len(ordered) * index // 4:len(ordered) * (index + 1) // 4]
+              print(" ".join(chunk[(2 * i + 1) * len(chunk) // 16] for i in range(8)))
+          PYTHON
+          run_probe() {
+            local batch=0 row status start
+            while IFS= read -r row; do
+              batch=$((batch+1))
+              read -r -a targets <<<"$row"
+              (( ${#targets[@]} == 8 ))
+              export CCACHE_STATSLOG="$RUNNER_TEMP/arm64-probe-batch-${batch}.stats"
+              start=$SECONDS
+              status=0
+              timeout --signal=INT --kill-after=20s 8m autoninja -C "$out" "${targets[@]}" \
+                > "$RUNNER_TEMP/arm64-probe-batch-${batch}.log" 2>&1 || status=$?
+              tail -n 18 "$RUNNER_TEMP/arm64-probe-batch-${batch}.log"
+              printf 'ARM64 cache quartile %d: %d targets sampled, elapsed %ds, Ninja exit %d\n' \
+                "$batch" "${#targets[@]}" "$((SECONDS-start))" "$status" | tee -a "$GITHUB_STEP_SUMMARY"
+              if [[ -s "$CCACHE_STATSLOG" ]]; then
+                /usr/bin/ccache --show-log-stats --verbose | tee -a "$GITHUB_STEP_SUMMARY"
+              fi
+              if (( status != 0 )); then return "$status"; fi
+            done < "$RUNNER_TEMP/arm64-probe-targets.txt"
+            echo 'Cache reuse measured; this probe does not produce an APK.' >> "$GITHUB_STEP_SUMMARY"
+          }
+          run_probe
       - name: Cross-compile the pinned Chromium browser as ARM64
+        if: env.ARM64_PHASE != 'cache-probe'
         id: build
         shell: bash
         run: |
