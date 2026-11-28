@@ -168,11 +168,25 @@ def launch():
 
 
 def first_run():
+    recovered_launcher = False
     deadline = time.monotonic() + 85
     while time.monotonic() < deadline:
         if foreground() != {PKG}:
             raise AssertionError("Kiwi left foreground on initial launch")
         _, nodes = screen()
+        if not recovered_launcher and any(
+            node.get("resource-id") == "android:id/alertTitle" and named(node, "Quickstep isn't responding")
+            for node in nodes
+        ):
+            # QA v5 evidence: a guest-launcher ANR obscured the Kiwi welcome.
+            # This is a disposable AVD; only dismiss the exact non-Kiwi dialog,
+            # and never dismiss a Kiwi ANR or repeat a failed dismissal.
+            snapshot("01b-guest-launcher-anr")
+            tap(affordance(nodes, lambda n: n.get("resource-id") == "android:id/aerr_close"
+                           and named(n, "Close app"), "Quickstep-only Close app"))
+            recovered_launcher = True
+            time.sleep(2)
+            continue
         if any(url_field(node) for node in nodes):
             return
         buttons = [node for node in nodes if node.get("package") == PKG and node.get("clickable") == "true"
