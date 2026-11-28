@@ -171,6 +171,15 @@ def open_url(url):
     adb("shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
     adb("shell", "input", "text", url)
     press("KEYCODE_ENTER")
+    if url == "chrome://extensions":
+        # After reboot the IME can consume Enter and leave the genuine
+        # exact URL suggestion open. Select that visible row if necessary.
+        time.sleep(1)
+        _, after = screen()
+        exact = [n for n in after if n.get("package") == PKG
+                 and n.get("resource-id") == PKG + ":id/line_1" and named(n, url)]
+        if exact:
+            tap(affordance(exact, lambda n: True, "exact chrome://extensions suggestion"))
 
 
 def launch():
@@ -381,13 +390,15 @@ def main():
     adb("reboot")
     eventually(lambda: adb("shell", "getprop", "sys.boot_completed").strip() == b"1" and
                boot_count() > count and adb("shell", "pm", "path", "android"), "full Android reboot", 300)
+    print(f"Android boot count increased from {count} to {boot_count()}.")
     press("KEYCODE_MENU")
     adb("reverse", "tcp:8000", "tcp:8000")
     launch()
+    fixture_page(PASS, "12-after-android-reboot")
     manage_page()
     wait_nodes(lambda n: named(n, FIXTURE), "fixture still installed after Android reboot")
-    snapshot("12-reboot-extension-list", PKG)
-    fixture_page(PASS, "13-after-android-reboot")
+    snapshot("13-reboot-extension-list", PKG)
+    fixture_page(PASS, "14-recheck-after-android-reboot")
     print("Local MV3 load, disable and persistence passed.")
     if not menu_check():
         raise AssertionError("Local MV3 worked but normal extension management navigation did not pass.")
