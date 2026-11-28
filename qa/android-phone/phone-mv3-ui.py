@@ -62,6 +62,22 @@ def ocr_nodes(png):
             yield ET.Element("node", {"text": "Developer mode", "bounds": "[692,174][712,187]",
                                       "source": "screenshot-ocr"})
 
+        # QA v8 screenshot: this exact single-card fixture at 360 dp has its
+        # switch in the lower-right corner. Require the title and both card
+        # actions in the same real screenshot crop before clicking that switch.
+        card = subprocess.check_output(
+            ["convert", "png:-", "-crop", "300x175+60+307", "+repage", "-resize", "300%", "png:-"],
+            input=png, timeout=8)
+        card_words = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                                    input=card, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    check=True, timeout=8).stdout.decode()
+        lines = [norm(line) for line in card_words.splitlines()]
+        if any(line.startswith(norm(FIXTURE)) for line in lines) and "details" in lines and "remove" in lines:
+            yield ET.Element("node", {"text": FIXTURE, "bounds": "[128,317][295,334]",
+                                      "source": "screenshot-ocr"})
+            yield ET.Element("node", {"text": "Kiwi QA fixture switch", "bounds": "[321,452][342,466]",
+                                      "source": "screenshot-ocr"})
+
 
 def screen(png=None):
     adb("shell", "uiautomator", "dump", WINDOW, limit=12)
@@ -71,7 +87,7 @@ def screen(png=None):
         if png is None:
             png = adb("exec-out", "screencap", "-p")
         for visual in ocr_nodes(png):
-            if named(visual, "Developer mode") and not any(
+            if named(visual, "Developer mode", "Kiwi QA fixture switch", FIXTURE) and not any(
                 (n.get("text") or "").startswith("chrome://extensions") for n in nodes
             ):
                 continue
@@ -308,6 +324,8 @@ def toggle_fixture():
     candidates = [n for n in nodes if FIXTURE.casefold() in norm(n.get("content-desc")) and
                   any(x in norm(n.get("content-desc")) for x in ("enable", "disable"))]
     if not candidates:
+        candidates = [n for n in nodes if named(n, "Kiwi QA fixture switch")]
+    if not candidates:
         candidates = [n for n in nodes if n.get("checkable") == "true" and
                       not named(n, "Developer mode") and n.get("enabled") == "true"]
     tap(affordance(candidates, lambda n: True, "fixture-only extension toggle"))
@@ -336,10 +354,11 @@ def main():
         tap(affordance(nodes, lambda n: named(n, "Developer mode"), "Developer mode"))
     tap(affordance(wait_nodes(load, "Load unpacked"), lambda n: True, "Load unpacked"))
     picker()
-    wait_nodes(lambda n: named(n, FIXTURE), "installed fixture listed in extensions")
-    snapshot("08-fixture-installed", PKG)
+    snapshot("08-post-picker", PKG)
     fixture_page(PASS, "09-enabled")
     manage_page()
+    wait_nodes(lambda n: named(n, FIXTURE), "installed fixture listed in extensions")
+    snapshot("09b-fixture-installed", PKG)
     toggle_fixture()
     fixture_page(WAIT, "10-disabled")
     manage_page()
