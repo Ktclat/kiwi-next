@@ -384,8 +384,19 @@ def menu_check():
 
 
 def toggle_fixture():
-    _, nodes = screen()
-    assert any(named(n, FIXTURE) for n in nodes)
+    def fixture_controls():
+        # A one-off host OCR timeout is retried within the existing bounded wait.
+        if foreground() != {PKG}:
+            return None
+        _, nodes = screen()
+        if foreground() != {PKG} or not any(
+            n.get("package") == PKG and url_field(n)
+            and (n.get("text") or "").startswith("chrome://extensions") for n in nodes
+        ):
+            return None
+        return nodes if any(named(n, FIXTURE) for n in nodes) else None
+
+    nodes = eventually(fixture_controls, "fixture controls in Kiwi extension management")
     candidates = [n for n in nodes if FIXTURE.casefold() in norm(n.get("content-desc")) and
                   any(x in norm(n.get("content-desc")) for x in ("enable", "disable"))]
     if not candidates:
