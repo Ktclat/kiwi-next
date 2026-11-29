@@ -191,7 +191,6 @@ jobs:
           export TARGET_SAMPLE="$RUNNER_TEMP/arm-pilot-targets"
           export CCACHE_DIR="$RUNNER_TEMP/arm-pilot-ccache"
           export CCACHE_COMPILERCHECK=content CCACHE_CONFIGPATH=/dev/null
-          export CCACHE_STATSLOG="$RUNNER_TEMP/arm-pilot-compiler.stats"
           mkdir "$CCACHE_DIR"
           if [[ "$HANDOFF_STAGE" == consumer ]]; then
             [[ '${{ steps.restored.outputs.cache-hit }}' == true ]]
@@ -201,6 +200,7 @@ jobs:
             export CCACHE_READONLY=1
           fi
           /usr/bin/ccache --zero-stats
+          /usr/bin/ccache --print-stats | grep -E '^(direct_cache_hit|preprocessed_cache_hit|cache_miss)[[:space:]]'
           mapfile -t targets < "$TARGET_SAMPLE"
           (( ${#targets[@]} == 12 ))
           elapsed=$SECONDS
@@ -217,8 +217,9 @@ jobs:
               sha256sum "$target"
             done
           ) > "$target_log"
-          /usr/bin/ccache --print-log-stats > "$RUNNER_TEMP/arm-pilot-stats"
-          /usr/bin/ccache --show-log-stats --verbose
+          # This cache directory was new and only the selected paths call ccache.
+          /usr/bin/ccache --print-stats > "$RUNNER_TEMP/arm-pilot-stats"
+          /usr/bin/ccache --show-stats --verbose
           read -r hits misses < <(awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit)$/ {h+=$2}
               $1=="cache_miss" {m+=$2} END {print h+0, m+0}' "$RUNNER_TEMP/arm-pilot-stats")
           printf '%s: selected-object cache hits %d, misses %d.\n' "$HANDOFF_STAGE" "$hits" "$misses" |
