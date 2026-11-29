@@ -1,0 +1,265 @@
+name: Kiwi ARM64 bounded compiler handoff
+
+on:
+  push:
+    branches: [test/android-checkpoint]
+    paths:
+      - '.github/workflows/android-arm64-handoff.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: kiwi-android-arm64-engine
+  cancel-in-progress: false
+
+env:
+  DEPOT_TOOLS_UPDATE: '0'
+  DEPOT_TOOLS_REVISION: ac31fc680158b9ad57e4020e53943a6abd85fcd7
+  ANDROID_GN_PATCH_SHA256: 'f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7'
+  PILOT_KEY: kiwi-arm64-handoff-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  producer:
+    if: github.repository == 'Ktclat/kiwi-next' && github.ref == 'refs/heads/test/android-checkpoint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      HANDOFF_STAGE: producer
+    steps: &steps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Test signer validation before starting the Chromium build
+        run: python3 -m unittest discover -s tests -p test_check_apk_signer.py
+      - name: Check capacity on a disposable hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+            echo "Only run disk preparation on a disposable GitHub-hosted runner" >&2
+            exit 1
+          fi
+          echo "Before preparation"
+          df -h "$RUNNER_TEMP"
+          # This specific Linux runner is dedicated to Android Chromium.
+          # Remove only the unrelated preinstalled toolchains, not SDK or user files.
+          sudo rm -rf -- /usr/share/dotnet /opt/ghc /usr/local/swift /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Chromium sync uses its own pinned NDK. Keep the runner build-tools
+          # for aapt/apksigner and do not remove the whole Android installation.
+          if [[ "$ANDROID_HOME" == /usr/local/lib/android/sdk ]]; then
+            sudo rm -rf -- "$ANDROID_HOME/ndk"
+          fi
+          echo "After preparation"
+          df -h "$RUNNER_TEMP"
+          python3 tools/kiwi.py preflight "$RUNNER_TEMP"
+      - name: Verify and prepare official sources
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/kiwi.py verify --role heritage
+          tools="$RUNNER_TEMP/depot_tools"
+          git init -q "$tools"
+          git -C "$tools" fetch --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS_REVISION"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$tools" rev-parse HEAD)" == "$DEPOT_TOOLS_REVISION" ]]
+          # With DEPOT_TOOLS_UPDATE=0, gclient skips both the git update and
+          # its normal bundled Python setup. Run only the pinned bootstrap.
+          (
+            cd "$tools"
+            base_dir="$tools"
+            set +u # The upstream shell bootstrap uses optional environment variables.
+            source ./cipd_bin_setup.sh
+            cipd_bin_setup
+            source ./bootstrap_python3
+            bootstrap_python3
+          )
+          [[ -s "$tools/python3_bin_reldir.txt" ]]
+          [[ "$(git -C "$tools" rev-parse HEAD)" == "$DEPOT_TOOLS_REVISION" ]]
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Sync pinned Chromium Android source and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(jq -er '.sources[] | select(.role=="candidate") | .commit' sources.lock.json)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          mkdir "$RUNNER_TEMP/chromium"
+          cd "$RUNNER_TEMP/chromium"
+          gclient config --name src --unmanaged https://chromium.googlesource.com/chromium/src.git
+          printf "\ntarget_os = ['android']\n" >> .gclient
+          gclient sync --nohooks --no-history --revision "src@$sha"
+          python3 "$GITHUB_WORKSPACE/tools/kiwi.py" verify-checkout src
+          df -h .
+      - name: Install pinned Android dependencies and generate GN
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          build/install-build-deps.sh --android --no-prompt
+          gclient runhooks
+          python3 "$GITHUB_WORKSPACE/tools/kiwi.py" prepare "$PWD" arm64
+
+          sudo apt-get install --no-install-recommends -y ccache
+          /usr/bin/ccache --version
+          cat >> out/kiwinext-arm64/args.gn <<'GN_ARGS'
+          use_siso = false
+          # Reuse cacheable Android compiler outputs across disposable runners.
+          use_clang_modules = false
+          cc_wrapper = "/usr/bin/ccache"
+          GN_ARGS
+          # Chromium 66e768e75d7e6cb6f649b19b3b9006a5c75c169b, bug 572931511.
+          # Backport only the two GN edges; this job does not use Siso.
+          # Keep the clean checkout verification above, before any patch.
+          patch="$GITHUB_WORKSPACE/patches/chromium-572931511-android-gn.patch"
+          printf '%s  %s\n' "$ANDROID_GN_PATCH_SHA256" "$patch" | sha256sum --check
+          git apply --check --verbose "$patch"
+          git apply "$patch"
+          git diff --check
+          git diff --name-only | diff -u <(printf '%s\n' \
+            chrome/browser/offline_pages/BUILD.gn chrome/browser/webapps/BUILD.gn) -
+          gn gen out/kiwinext-arm64 --fail-on-unused-args
+          for target in //chrome/browser/offline_pages:impl //chrome/browser/webapps:android_impl; do
+            gn desc out/kiwinext-arm64 "$target" deps | grep -E '^[[:space:]]*//components/paint_preview/buildflags(:buildflags)?([[:space:]]|$)'
+          done
+      - name: Select real ARM64 APK objects and fingerprint their build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          out=out/kiwinext-arm64
+          export TARGET_SAMPLE="$RUNNER_TEMP/arm-pilot-targets"
+          ninja -C "$out" -t graph chrome_public_apk > "$RUNNER_TEMP/arm-pilot-graph"
+          python3 - "$RUNNER_TEMP/arm-pilot-graph" > "$TARGET_SAMPLE" <<'PYTHON'
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
+
+          graph = Path(sys.argv[1]).read_text()
+          labels = set(re.findall(r'\[label="(obj/[A-Za-z0-9_+./-]+\.o)"\]', graph))
+          groups = ("obj/base/", "obj/chrome/browser/", "obj/components/", "obj/net/",
+                    "obj/third_party/blink/renderer/", "obj/v8/")
+          for group in groups:
+              choices = [p for p in labels if p.startswith(group) and '..' not in p.split('/')]
+              if len(choices) < 10:
+                  raise SystemExit(f"Too few reachable ARM64 APK candidates for {group}: {len(choices)}")
+              print(*sorted(choices, key=lambda p: hashlib.sha256(p.encode()).digest())[:2], sep="\n")
+          PYTHON
+          wrapper="$RUNNER_TEMP/arm-pilot-cc"
+          cat > "$wrapper" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          output=
+          next=false
+          for token; do
+            if [[ "$next" == true ]]; then output="$token"; break; fi
+            if [[ "$token" == -o ]]; then next=true; fi
+          done
+          if [[ -n "$output" ]] && grep -Fxq -- "$output" "$TARGET_SAMPLE"; then
+            exec /usr/bin/ccache "$@"
+          else
+            exec "$@"
+          fi
+          WRAPPER
+          chmod 0755 "$wrapper"
+          sed -i 's|^cc_wrapper =.*|cc_wrapper = "'"$wrapper"'"|' "$out/args.gn"
+          gn gen "$out" --fail-on-unused-args
+          {
+            printf '%s\n' "$(pwd -P)" "${ImageVersion:?}" "$(git rev-parse HEAD)" "$DEPOT_TOOLS_REVISION" "$ANDROID_GN_PATCH_SHA256"
+            sha256sum "$out/args.gn" "$wrapper" "$TARGET_SAMPLE"
+            /usr/bin/ccache --version
+          } > "$RUNNER_TEMP/arm-pilot-inputs"
+      - name: Restore the exact same-run compiler checkpoint
+        if: env.HANDOFF_STAGE == 'consumer'
+        id: restored
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm-pilot-exchange
+          key: ${{ env.PILOT_KEY }}
+          fail-on-cache-miss: true
+      - name: Compile sampled objects or verify their actual warm reuse
+        id: sample
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          out=out/kiwinext-arm64
+          exchange="$RUNNER_TEMP/arm-pilot-exchange"
+          export TARGET_SAMPLE="$RUNNER_TEMP/arm-pilot-targets"
+          export CCACHE_DIR="$RUNNER_TEMP/arm-pilot-ccache"
+          export CCACHE_COMPILERCHECK=content CCACHE_CONFIGPATH=/dev/null
+          export CCACHE_STATSLOG="$RUNNER_TEMP/arm-pilot-compiler.stats"
+          mkdir "$CCACHE_DIR"
+          if [[ "$HANDOFF_STAGE" == consumer ]]; then
+            [[ '${{ steps.restored.outputs.cache-hit }}' == true ]]
+            (cd "$exchange" && sha256sum -c SHA256SUMS)
+            cmp "$exchange/inputs.txt" "$RUNNER_TEMP/arm-pilot-inputs"
+            zstd -qdc "$exchange/ccache.tar.zst" | tar -xf - -C "$CCACHE_DIR" --no-same-owner
+            export CCACHE_READONLY=1
+          fi
+          /usr/bin/ccache --zero-stats
+          mapfile -t targets < "$TARGET_SAMPLE"
+          (( ${#targets[@]} == 12 ))
+          elapsed=$SECONDS
+          timeout --signal=INT --kill-after=30s 35m autoninja -C "$out" "${targets[@]}"             > "$RUNNER_TEMP/arm-pilot-build.log" 2>&1 || {
+              tail -n 40 "$RUNNER_TEMP/arm-pilot-build.log"; exit 1;
+            }
+          echo "$HANDOFF_STAGE selected build took $((SECONDS-elapsed)) seconds."
+          target_log="$RUNNER_TEMP/arm-pilot-object-hashes"
+          (
+            cd "$out"
+            for target in "${targets[@]}"; do
+              test -s "$target"
+              LC_ALL=C readelf -h "$target" | grep -E 'Machine:[[:space:]]+AArch64' > /dev/null
+              sha256sum "$target"
+            done
+          ) > "$target_log"
+          /usr/bin/ccache --print-log-stats > "$RUNNER_TEMP/arm-pilot-stats"
+          /usr/bin/ccache --show-log-stats --verbose
+          read -r hits misses < <(awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit)$/ {h+=$2}
+              $1=="cache_miss" {m+=$2} END {print h+0, m+0}' "$RUNNER_TEMP/arm-pilot-stats")
+          printf '%s: selected-object cache hits %d, misses %d.\n' "$HANDOFF_STAGE" "$hits" "$misses" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$HANDOFF_STAGE" == consumer ]]; then
+            cmp "$exchange/objects.sha256" "$target_log"
+            (( hits == 12 && misses == 0 ))
+            echo 'Fresh runner reproduced all 12 selected AArch64 outputs from the compiler cache.' |
+              tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          (( misses == 12 && hits == 0 ))
+          mkdir "$exchange"
+          tar -C "$CCACHE_DIR" -cf - . | zstd -q -T2 -3 -o "$exchange/ccache.tar.zst"
+          cp "$RUNNER_TEMP/arm-pilot-inputs" "$exchange/inputs.txt"
+          cp "$target_log" "$exchange/objects.sha256"
+          (cd "$exchange" && sha256sum ccache.tar.zst objects.sha256 inputs.txt > SHA256SUMS)
+      - name: Fail closed unless the pilot fits existing free cache space
+        if: env.HANDOFF_STAGE == 'producer'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          usage="$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage")"
+          used="$(jq -er --arg repo "$GITHUB_REPOSITORY" 'select(.full_name == $repo) | .active_caches_size_in_bytes' <<< "$usage")"
+          [[ "$used" =~ ^[0-9]{1,12}$ ]]
+          read -r packed _ < <(du -sb "$RUNNER_TEMP/arm-pilot-exchange")
+          printf 'Existing cache %s bytes, compressed pilot handoff %s bytes.\n' "$used" "$packed"
+          (( packed > 0 && packed <= 25000000 && used + packed + 20000000 <= 9500000000 ))
+      - name: Save one small, isolated same-run checkpoint
+        if: env.HANDOFF_STAGE == 'producer'
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm-pilot-exchange
+          key: ${{ env.PILOT_KEY }}
+  consumer:
+    needs: producer
+    if: github.repository == 'Ktclat/kiwi-next' && github.ref == 'refs/heads/test/android-checkpoint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      HANDOFF_STAGE: consumer
+    steps: *steps
