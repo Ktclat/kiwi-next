@@ -19,7 +19,7 @@ env:
   DEPOT_TOOLS_UPDATE: '0'
   DEPOT_TOOLS_REVISION: ac31fc680158b9ad57e4020e53943a6abd85fcd7
   ANDROID_GN_PATCH_SHA256: 'f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7'
-  ARM64_PHASE: cache-probe
+  ARM64_PHASE: speed-probe
   ARM64_SEED_CACHE: kiwi-arm64-engine-v1-46173216255-1
   CHAIN_CACHE: kiwi-arm64-engine-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -144,15 +144,15 @@ jobs:
             exit 1
           fi
       - name: Restore the exact ARM64 checkpoint for a bounded reuse probe
-        if: env.ARM64_PHASE == 'cache-probe'
+        if: env.ARM64_PHASE == 'cache-probe' || env.ARM64_PHASE == 'speed-probe'
         id: seed
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
         with:
           path: ${{ runner.temp }}/kiwi-arm64-checkpoint
           key: ${{ env.ARM64_SEED_CACHE }}
           fail-on-cache-miss: true
-      - name: Measure reuse across the previous ARM64 compile
-        if: env.ARM64_PHASE == 'cache-probe' && steps.seed.outputs.cache-hit == 'true'
+      - name: Compare bounded ARM64 compiler profiles without uploading caches
+        if: (env.ARM64_PHASE == 'cache-probe' || env.ARM64_PHASE == 'speed-probe') && steps.seed.outputs.cache-hit == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -218,9 +218,76 @@ jobs:
             done < "$RUNNER_TEMP/arm64-probe-targets.txt"
             echo 'Cache reuse measured; this probe does not produce an APK.' >> "$GITHUB_STEP_SUMMARY"
           }
-          run_probe
+          if [[ "$ARM64_PHASE" == cache-probe ]]; then
+            run_probe
+            exit
+          fi
+
+          # Benchmark only. Baseline/lean both use empty output trees, the same
+          # inputs and the same wrapper. Do not reuse these objects in release builds.
+          wrapper="$RUNNER_TEMP/kiwi-arm64-benchmark-compiler"
+          cat >"$wrapper" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          compiler="$1"
+          shift
+          if [[ "$KIWI_BENCH_PROFILE" == lean ]]; then
+            native=false
+            compile=false
+            for arg; do
+              case "$arg" in
+                --target=aarch64*android*) native=true ;;
+                -c) compile=true ;;
+              esac
+            done
+            if [[ "$native" == true && "$compile" == true ]]; then
+              args=()
+              changed=false
+              for arg; do
+                case "$arg" in
+                  -O2|-O3|-Os|-Oz) args+=(-O1); changed=true ;;
+                  *) args+=("$arg") ;;
+                esac
+              done
+              if [[ "$changed" == true ]]; then
+                printf '%s\n' O1 >> "$KIWI_BENCH_REWRITES"
+              fi
+              exec "$compiler" "${args[@]}"
+            fi
+          fi
+          exec "$compiler" "$@"
+          WRAPPER
+          chmod 0755 "$wrapper"
+          mapfile -t samples < <(tr ' ' '\n' < "$RUNNER_TEMP/arm64-probe-targets.txt")
+          (( ${#samples[@]} == 32 ))
+          for variant in baseline lean; do
+            dest="out/bench-arm64-$variant"
+            mkdir "$dest"
+            sed 's|^cc_wrapper =.*|cc_wrapper = "'"$wrapper"'"|' "$out/args.gn" > "$dest/args.gn"
+            gn gen "$dest" --fail-on-unused-args
+            export KIWI_BENCH_PROFILE="$variant"
+            export KIWI_BENCH_REWRITES="$RUNNER_TEMP/arm64-bench-$variant-changes"
+            : > "$KIWI_BENCH_REWRITES"
+            start=$SECONDS
+            status=0
+            timeout --signal=INT --kill-after=30s 25m autoninja -C "$dest" "${samples[@]}" \
+              > "$RUNNER_TEMP/arm64-bench-$variant.log" 2>&1 || status=$?
+            tail -n 24 "$RUNNER_TEMP/arm64-bench-$variant.log"
+            for sample in "${samples[@]}"; do
+              if [[ ! -s "$dest/$sample" ]]; then
+                echo "::error::ARM64 benchmark did not produce a required sample object ($variant)."
+                exit 1
+              fi
+            done
+            printf 'ARM64 compiler benchmark %s: %s sec, %s optimized calls adjusted, exit %s\n' \
+              "$variant" "$((SECONDS-start))" "$(wc -l < "$KIWI_BENCH_REWRITES")" "$status" | tee -a "$GITHUB_STEP_SUMMARY"
+            (( status == 0 ))
+            if [[ "$variant" == lean ]]; then
+              test -s "$KIWI_BENCH_REWRITES"
+            fi
+          done
       - name: Cross-compile the pinned Chromium browser as ARM64
-        if: env.ARM64_PHASE != 'cache-probe'
+        if: env.ARM64_PHASE == 'package'
         id: build
         shell: bash
         run: |
