@@ -19,7 +19,7 @@ env:
   DEPOT_TOOLS_UPDATE: '0'
   DEPOT_TOOLS_REVISION: ac31fc680158b9ad57e4020e53943a6abd85fcd7
   ANDROID_GN_PATCH_SHA256: 'f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7'
-  ARM64_PHASE: speed-probe
+  ARM64_PHASE: shard-plan
   ARM64_SEED_CACHE: kiwi-arm64-engine-v1-46173216255-1
   CHAIN_CACHE: kiwi-arm64-engine-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -125,6 +125,60 @@ jobs:
           for target in //chrome/browser/offline_pages:impl //chrome/browser/webapps:android_impl; do
             gn desc out/kiwinext-arm64 "$target" deps | grep -E '^[[:space:]]*//components/paint_preview/buildflags(:buildflags)?([[:space:]]|$)'
           done
+      - name: Inventory existing cache headroom and partition the actual APK dependency graph
+        if: env.ARM64_PHASE == 'shard-plan'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          out=out/kiwinext-arm64
+          ninja -C "$out" -t graph chrome_public_apk > "$RUNNER_TEMP/arm-shard-graph.dot"
+          ninja -C "$out" -t targets all > "$RUNNER_TEMP/arm-shard-targets.txt"
+          python3 - "$RUNNER_TEMP/arm-shard-graph.dot" "$RUNNER_TEMP/arm-shard-targets.txt" <<'PYTHON' | tee -a "$GITHUB_STEP_SUMMARY"
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
+
+          graph, targets = map(Path, sys.argv[1:])
+          assert targets.is_file() and graph.stat().st_size > 0
+          allowed = re.compile(r"obj/[0-9A-Za-z_+./-]+\.o")
+          rules = {}
+          for line in targets.read_text().splitlines():
+              path, sep, rule = line.partition(": ")
+              if sep and allowed.fullmatch(path) and ".." not in path.split("/"):
+                  rules[path] = rule
+          selected = set()
+          for line in graph.open():
+              match = re.match(r'\s*"[^"]+"\s*\[label="([^"]+)"\]', line)
+              if match and match.group(1) in rules:
+                  selected.add(match.group(1))
+          if not 20000 <= len(selected) <= 200000:
+              raise SystemExit(f"Unexpected reachable object count: {len(selected)}")
+          ordered = sorted(selected)
+          print(f"ARM64 APK reachable object targets: {len(ordered)}")
+          print("Object set SHA256:", hashlib.sha256("\n".join(ordered).encode()).hexdigest())
+          for n in (4, 8):
+              shards = [[] for _ in range(n)]
+              for path in ordered:
+                  shard = int.from_bytes(hashlib.sha256(path.encode()).digest()[:8], "big") % n
+                  shards[shard].append(path)
+              print(f"Shards ({n}): " + " ".join(str(len(bucket)) for bucket in shards))
+              print(f"Maximum single-shard command argument bytes: {max(sum(len(x) + 1 for x in bucket) for bucket in shards)}")
+          PYTHON
+
+          usage="$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage")"
+          used="$(jq -er --arg repo "$GITHUB_REPOSITORY" \
+            'select(.full_name == $repo) | .active_caches_size_in_bytes | select(type == "number" and . >= 0)' <<<"$usage")"
+          [[ "$used" =~ ^[0-9]{1,12}$ ]]
+          printf 'GitHub Actions cache bytes: %s; headroom before conservative 9.5 GB guard: %s.\n' \
+            "$used" "$((9500000000 - used))" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" |
+            jq -r '.[].actions_caches[] | [.id, .ref, .key, .size_in_bytes, .last_accessed_at] | @tsv' |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Plan only: no compile, cache write, deletion, or artifact upload."
       - name: Check the actual pinned build's engineering keystore before compiling
         shell: bash
         env:
