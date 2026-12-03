@@ -1,0 +1,47 @@
+name: Remove two superseded x64 caches
+
+on:
+  push:
+    branches: [test/android-checkpoint]
+    paths: ['.github/workflows/expire-two-x64-caches.yml']
+
+permissions:
+  actions: write
+
+jobs:
+  expire:
+    if: github.repository == 'Ktclat/kiwi-next' && github.ref == 'refs/heads/test/android-checkpoint' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify exact cache IDs and delete only superseded x64 entries
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == Ktclat/kiwi-next && "$GITHUB_REF" == refs/heads/test/android-checkpoint ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/caches"
+          ref='refs/heads/test/android-checkpoint'
+          ids=(11226848051 11233535615)
+          keys=(kiwi-apk-extended-v1-46066631639-1 kiwi-apk-extended-v1-46093054194-1)
+          sizes=(1509489264 2591303740)
+          snapshot() { gh api --paginate --slurp "$endpoint?per_page=100"; }
+          data="$(snapshot)"
+          pending=()
+          for i in "${!ids[@]}"; do
+            rows="$(jq -c --argjson id "${ids[i]}" '[.[].actions_caches[] | select(.id == $id)]' <<< "$data")"
+            if [[ "$rows" == '[]' ]]; then
+              echo "${ids[i]} already absent"
+              continue
+            fi
+            jq -e --arg key "${keys[i]}" --arg ref "$ref" --argjson bytes "${sizes[i]}" 'length == 1 and (.[0] | .key == $key and .ref == $ref and .size_in_bytes == $bytes)' <<< "$rows" >/dev/null
+            pending+=("${ids[i]}")
+          done
+          for id in "${pending[@]}"; do
+            gh api --method DELETE "$endpoint/$id" --silent
+            echo "Deleted verified cache ID $id"
+          done
+          data="$(snapshot)"
+          jq -e '[.[].actions_caches[] | select(.id == 11226848051 or .id == 11233535615)] | length == 0' <<< "$data" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage" --jq '.active_caches_size_in_bytes'
