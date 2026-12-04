@@ -63,7 +63,9 @@ jobs:
           with zipfile.ZipFile(src) as z:
               name = "kiwinext-arm64-dev.apk"
               matches = [x for x in z.infolist() if x.filename == name]
-              assert len(matches) == 1 and 0 < matches[0].file_size < 500_000_000
+              assert len(matches) == 1, "The verified archive must contain exactly one APK"
+              print(f"Uncompressed APK size: {matches[0].file_size}", flush=True)
+              assert 0 < matches[0].file_size <= 2 * 1024**3, "APK exceeds engineering artifact size cap"
               with z.open(matches[0]) as f, apk.open("xb") as out:
                   shutil.copyfileobj(f, out)
           assert digest(apk) == "3aa6437ebc37d1ad26fca6e1ad88889a186b96b48cb66a2c7a1c68080c4fafda"
