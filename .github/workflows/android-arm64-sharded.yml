@@ -27,7 +27,7 @@ jobs:
   budget:
     if: github.repository == 'Ktclat/kiwi-next' && github.ref == 'refs/heads/test/android-checkpoint'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 9
     steps:
       - name: Verify live space for eight bounded caches without deleting anything
         shell: bash
@@ -35,14 +35,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          usage="$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage")"
-          used="$(jq -er --arg repo "$GITHUB_REPOSITORY" 'select(.full_name == $repo) | .active_caches_size_in_bytes' <<< "$usage")"
-          [[ "$used" =~ ^[0-9]{1,12}$ ]]
-          printf 'Current repository cache: %s bytes. Minimum free safety margin: %s bytes.\n' "$used" "$((8 * SHARD_CAP + 200000000))"
-          if (( used + 8 * SHARD_CAP + 200000000 > CACHE_GUARD )); then
-            echo '::error::Not enough free repository cache for eight shards; no caches were changed.'
-            exit 1
-          fi
+          # GitHub may report stale aggregate usage just after deleting a cache.
+          # Never start shards until the server-side budget is actually safe.
+          reserve="$((8 * SHARD_CAP + 200000000))"
+          for check in {1..9}; do
+            usage="$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage")"
+            used="$(jq -er --arg repo "$GITHUB_REPOSITORY" 'select(.full_name == $repo) | .active_caches_size_in_bytes' <<< "$usage")"
+            [[ "$used" =~ ^[0-9]{1,12}$ ]]
+            printf 'Check %s/9: current cache %s bytes; required headroom %s bytes.\n' "$check" "$used" "$reserve"
+            if (( used + reserve <= CACHE_GUARD )); then
+              exit 0
+            fi
+            if (( check < 9 )); then sleep 45; fi
+          done
+          echo '::error::Not enough free repository cache for eight shards; no caches were changed.'
+          exit 1
   producer:
     needs: budget
     if: github.repository == 'Ktclat/kiwi-next' && github.ref == 'refs/heads/test/android-checkpoint'
