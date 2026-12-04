@@ -1,0 +1,397 @@
+name: Kiwi ARM64 package from verified shard set
+
+on:
+  push:
+    branches: [test/android-checkpoint]
+    paths: ['.github/workflows/android-arm64-repackage.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: kiwi-android-arm64-engine
+  cancel-in-progress: false
+
+env:
+  DEPOT_TOOLS_UPDATE: '0'
+  DEPOT_TOOLS_REVISION: ac31fc680158b9ad57e4020e53943a6abd85fcd7
+  ANDROID_GN_PATCH_SHA256: 'f24303fa91425e2abf5d6431521898eb57a9cac459bbbd74d640cc511b8fb5e7'
+  PHONE_MENU_PATCH_SHA256: 'bf40538098849fa1fa653ee958a65869f1d60546c3887677e5c68a75b13726cb'
+  CHAIN_KEY: kiwi-arm64-shards-v1-47232406646-1
+
+jobs:
+  consumer:
+    if: github.repository == 'Ktclat/kiwi-next' && github.ref == 'refs/heads/test/android-checkpoint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      HANDOFF_STAGE: consumer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 9b76569e02fb3da32274eba61d84848974a01e85
+      - name: Test signer validation before starting the Chromium build
+        run: python3 -m unittest discover -s tests -p test_check_apk_signer.py
+      - name: Check capacity on a disposable hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+            echo "Only run disk preparation on a disposable GitHub-hosted runner" >&2
+            exit 1
+          fi
+          echo "Before preparation"
+          df -h "$RUNNER_TEMP"
+          # This specific Linux runner is dedicated to Android Chromium.
+          # Remove only the unrelated preinstalled toolchains, not SDK or user files.
+          sudo rm -rf -- /usr/share/dotnet /opt/ghc /usr/local/swift /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Chromium sync uses its own pinned NDK. Keep the runner build-tools
+          # for aapt/apksigner and do not remove the whole Android installation.
+          if [[ "$ANDROID_HOME" == /usr/local/lib/android/sdk ]]; then
+            sudo rm -rf -- "$ANDROID_HOME/ndk"
+          fi
+          echo "After preparation"
+          df -h "$RUNNER_TEMP"
+          python3 tools/kiwi.py preflight "$RUNNER_TEMP"
+      - name: Verify and prepare official sources
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/kiwi.py verify --role heritage
+          tools="$RUNNER_TEMP/depot_tools"
+          git init -q "$tools"
+          git -C "$tools" fetch --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS_REVISION"
+          git -C "$tools" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$tools" rev-parse HEAD)" == "$DEPOT_TOOLS_REVISION" ]]
+          # With DEPOT_TOOLS_UPDATE=0, gclient skips both the git update and
+          # its normal bundled Python setup. Run only the pinned bootstrap.
+          (
+            cd "$tools"
+            base_dir="$tools"
+            set +u # The upstream shell bootstrap uses optional environment variables.
+            source ./cipd_bin_setup.sh
+            cipd_bin_setup
+            source ./bootstrap_python3
+            bootstrap_python3
+          )
+          [[ -s "$tools/python3_bin_reldir.txt" ]]
+          [[ "$(git -C "$tools" rev-parse HEAD)" == "$DEPOT_TOOLS_REVISION" ]]
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Sync pinned Chromium Android source and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(jq -er '.sources[] | select(.role=="candidate") | .commit' sources.lock.json)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          mkdir "$RUNNER_TEMP/chromium"
+          cd "$RUNNER_TEMP/chromium"
+          gclient config --name src --unmanaged https://chromium.googlesource.com/chromium/src.git
+          printf "\ntarget_os = ['android']\n" >> .gclient
+          gclient sync --nohooks --no-history --revision "src@$sha"
+          # Retry only the remote ref lookup timeout; other verification failures stop immediately.
+          for attempt in 1 2 3 4; do
+            if verify_output="$(python3 "$GITHUB_WORKSPACE/tools/kiwi.py" verify-checkout src 2>&1)"; then
+              printf '%s\n' "$verify_output"
+              break
+            fi
+            printf '%s\n' "$verify_output" >&2
+            if (( attempt == 4 )) || ! grep -Eq 'ls-remote.*timed out after 45 seconds' <<< "$verify_output"; then
+              exit 1
+            fi
+            sleep "$((attempt * 15))"
+          done
+          df -h .
+      - name: Install pinned Android dependencies and generate GN
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          build/install-build-deps.sh --android --no-prompt
+          gclient runhooks
+          python3 "$GITHUB_WORKSPACE/tools/kiwi.py" prepare "$PWD" arm64
+
+          sudo apt-get install --no-install-recommends -y ccache
+          /usr/bin/ccache --version
+          cat >> out/kiwinext-arm64/args.gn <<'GN_ARGS'
+          use_siso = false
+          # Reuse cacheable Android compiler outputs across disposable runners.
+          use_clang_modules = false
+          cc_wrapper = "/usr/bin/ccache"
+          GN_ARGS
+          # Chromium 66e768e75d7e6cb6f649b19b3b9006a5c75c169b, bug 572931511.
+          # Backport only the two GN edges; this job does not use Siso.
+          # Keep the clean checkout verification above, before any patch.
+          patch="$GITHUB_WORKSPACE/patches/chromium-572931511-android-gn.patch"
+          printf '%s  %s\n' "$ANDROID_GN_PATCH_SHA256" "$patch" | sha256sum --check
+          git apply --check --verbose "$patch"
+          git apply "$patch"
+          menu="$GITHUB_WORKSPACE/patches/chromium-phone-extensions-menu.patch"
+          activity=chrome/android/java/src/org/chromium/chrome/browser/ChromeTabbedActivity.java
+          [[ "$(git hash-object "$activity")" == eb3e5785daad6ea265e0497a8c918af330c398c9 ]]
+          printf '%s  %s\n' "$PHONE_MENU_PATCH_SHA256" "$menu" | sha256sum -c
+          git apply --check "$menu"
+          git apply "$menu"
+          git diff --check
+          git diff --name-only | diff -u <(printf '%s\n' \
+            "$activity" chrome/browser/offline_pages/BUILD.gn chrome/browser/webapps/BUILD.gn) -
+          gn gen out/kiwinext-arm64 --fail-on-unused-args
+          for target in //chrome/browser/offline_pages:impl //chrome/browser/webapps:android_impl; do
+            gn desc out/kiwinext-arm64 "$target" deps | grep -E '^[[:space:]]*//components/paint_preview/buildflags(:buildflags)?([[:space:]]|$)'
+          done
+      - name: Split the actual APK’s object dependency graph deterministically
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          out=out/kiwinext-arm64
+          ninja -C "$out" -t graph chrome_public_apk > "$RUNNER_TEMP/arm64-graph"
+          ninja -C "$out" -t targets all > "$RUNNER_TEMP/arm64-targets"
+          python3 - "$RUNNER_TEMP" <<'PYTHON'
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          graph = (root / "arm64-graph").read_text()
+          known = {line.partition(": ")[0] for line in (root / "arm64-targets").read_text().splitlines()}
+          seen = set(re.findall(r'\[label="(obj/[A-Za-z0-9_+./-]+\.o)"\]', graph))
+          objects = sorted(p for p in seen & known if ".." not in p.split("/"))
+          if not 35000 <= len(objects) <= 48000:
+              raise SystemExit(f"Unexpected ARM64 object graph size: {len(objects)}")
+          buckets = [[] for _ in range(8)]
+          for path in objects:
+              buckets[int.from_bytes(hashlib.sha256(path.encode()).digest()[:8], "big") % 8].append(path)
+          for index, paths in enumerate(buckets):
+              argv_size = sum(len(path) + 1 for path in paths)
+              if not paths or argv_size > 450_000:
+                  raise SystemExit(f"Unexpected shard size at index {index}: {argv_size} bytes")
+              (root / f"arm64-plan-{index}").write_text("\n".join(paths) + "\n")
+              print(f"ARM64 shard {index}: {len(paths)} object paths, {argv_size} argv bytes")
+          (root / "arm64-plan-all").write_text("\n".join(objects) + "\n")
+          PYTHON
+          wrapper="$RUNNER_TEMP/arm64-sharded-cc"
+          cat > "$wrapper" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          output=
+          next=false
+          for token; do
+            if [[ "$next" == true ]]; then output="$token"; break; fi
+            if [[ "$token" == -o ]]; then next=true; fi
+          done
+          if [[ -n "$output" ]] && grep -Fxq -- "$output" "$TARGET_SET"; then
+            exec /usr/bin/ccache "$@"
+          fi
+          exec "$@"
+          WRAPPER
+          chmod 0755 "$wrapper"
+          sed -i 's|^cc_wrapper =.*|cc_wrapper = "'"$wrapper"'"|' "$out/args.gn"
+          gn gen "$out" --fail-on-unused-args
+          {
+            printf '%s\n' "$(pwd -P)" "${ImageVersion:?}" "$(git rev-parse HEAD)" "$DEPOT_TOOLS_REVISION" "$ANDROID_GN_PATCH_SHA256" "$PHONE_MENU_PATCH_SHA256"
+            sha256sum "$out/args.gn" "$wrapper" "$RUNNER_TEMP"/arm64-plan-{0,1,2,3,4,5,6,7,all}
+            sha256sum third_party/llvm-build/Release+Asserts/bin/clang
+            /usr/bin/ccache --version
+          } > "$RUNNER_TEMP/arm64-inputs"
+      - name: Check the actual pinned build's engineering keystore before compiling
+        if: env.HANDOFF_STAGE == 'consumer'
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          key=build/android/chromium-debug.keystore
+          [[ "$(git hash-object "$key")" == "$(git rev-parse "HEAD:$key")" ]]
+          expected="$(python3 "$GITHUB_WORKSPACE/tools/check_apk_signer.py" --expected)"
+          # This is the public upstream engineering key, not a user credential.
+          keytool -exportcert -keystore "$key" -storepass chromium -alias chromiumdebugkey -file "$RUNNER_TEMP/chromium-debug-cert.der"
+          read -r actual _ < <(sha256sum "$RUNNER_TEMP/chromium-debug-cert.der")
+          printf 'Pinned source keystore certificate SHA-256: %s\n' "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::The verified upstream engineering keystore differs from the expected certificate"
+            exit 1
+          fi
+      - name: Restore exact original shard 0
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-0
+          key: ${{ env.CHAIN_KEY }}-0
+          fail-on-cache-miss: true
+      - name: Restore exact original shard 1
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-1
+          key: ${{ env.CHAIN_KEY }}-1
+          fail-on-cache-miss: true
+      - name: Restore exact original shard 2
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-2
+          key: ${{ env.CHAIN_KEY }}-2
+          fail-on-cache-miss: true
+      - name: Restore exact original shard 3
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-3
+          key: ${{ env.CHAIN_KEY }}-3
+          fail-on-cache-miss: true
+      - name: Restore exact original shard 4
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-4
+          key: ${{ env.CHAIN_KEY }}-4
+          fail-on-cache-miss: true
+      - name: Restore exact original shard 5
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-5
+          key: ${{ env.CHAIN_KEY }}-5
+          fail-on-cache-miss: true
+      - name: Restore exact original shard 6
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-6
+          key: ${{ env.CHAIN_KEY }}-6
+          fail-on-cache-miss: true
+      - name: Restore exact original shard 7
+        if: env.HANDOFF_STAGE == 'consumer'
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ runner.temp }}/arm64-shard-7
+          key: ${{ env.CHAIN_KEY }}-7
+          fail-on-cache-miss: true
+      - name: Cross-compile a shard or link and package from all eight backends
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          out=out/kiwinext-arm64
+          export CCACHE_DIR="$RUNNER_TEMP/arm64-ccache-local"
+          export CCACHE_COMPILERCHECK=content CCACHE_CONFIGPATH=/dev/null CCACHE_REMOTE_ONLY=1
+          mkdir "$CCACHE_DIR"
+          if [[ "$HANDOFF_STAGE" == producer ]]; then
+            [[ "$SHARD_INDEX" =~ ^[0-7]$ ]]
+            export TARGET_SET="$RUNNER_TEMP/arm64-plan-$SHARD_INDEX"
+            backend="$RUNNER_TEMP/arm64-backend-$SHARD_INDEX"
+            exchange="$RUNNER_TEMP/arm64-shard-$SHARD_INDEX"
+            mkdir "$backend" "$exchange"
+            export CCACHE_REMOTE_STORAGE="file://$backend"
+            mapfile -t targets < "$TARGET_SET"
+          else
+            export TARGET_SET="$RUNNER_TEMP/arm64-plan-all"
+            backends=()
+            for index in {0..7}; do
+              src="$RUNNER_TEMP/arm64-shard-$index"
+              backend="$RUNNER_TEMP/arm64-backend-$index"
+              mkdir "$backend"
+              (cd "$src" && sha256sum -c SHA256SUMS)
+              cmp "$src/inputs.txt" "$RUNNER_TEMP/arm64-inputs"
+              cmp "$src/targets.txt" "$RUNNER_TEMP/arm64-plan-$index"
+              zstd -qdc "$src/backend.tar.zst" | tar -xf - -C "$backend" --no-same-owner
+              backends+=("file://$backend|read-only")
+            done
+            export CCACHE_REMOTE_STORAGE="${backends[*]}"
+            targets=(chrome_public_apk)
+          fi
+          /usr/bin/ccache --zero-stats
+          /usr/bin/ccache --print-stats | grep -E '^(remote_storage_hit|remote_storage_miss|cache_miss)[[:space:]]'
+          log="$RUNNER_TEMP/arm64-sharded-build.log"
+          (
+            while sleep 300; do
+              echo "ARM64 $HANDOFF_STAGE progress:"
+              tail -n 5 "$log"
+              df -h .
+            done
+          ) &
+          heartbeat=$!
+          trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
+          result=0
+          timeout --signal=INT --kill-after=30s 295m autoninja -C "$out" "${targets[@]}" > "$log" 2>&1 || result=$?
+          kill "$heartbeat" 2>/dev/null || true
+          trap - EXIT
+          tail -n 55 "$log"
+          /usr/bin/ccache --show-stats --verbose
+          /usr/bin/ccache --print-stats > "$RUNNER_TEMP/arm64-sharded-stats"
+          read -r hits misses < <(awk '
+            $1 ~ /^(direct_cache_hit|preprocessed_cache_hit)$/ {h+=$2}
+            $1=="cache_miss" {m+=$2}
+            END {print h+0, m+0}' "$RUNNER_TEMP/arm64-sharded-stats")
+          expected="$(wc -l < "$TARGET_SET")"
+          printf '%s: compiler hits %d, misses %d, planned objects %d, build exit %d.\n' \
+            "$HANDOFF_STAGE" "$hits" "$misses" "$expected" "$result"
+          (( result == 0 ))
+          if [[ "$HANDOFF_STAGE" == consumer ]]; then
+            test -s "$out/apks/ChromePublic.apk"
+            (( hits * 4 >= expected * 3 ))
+            exit 0
+          fi
+          (( misses * 4 >= expected * 3 ))
+          for target in "${targets[@]}"; do test -s "$out/$target"; done
+          tar -C "$backend" -cf - . | zstd -q -T2 -3 -o "$exchange/backend.tar.zst"
+          cp "$RUNNER_TEMP/arm64-inputs" "$exchange/inputs.txt"
+          cp "$TARGET_SET" "$exchange/targets.txt"
+          (cd "$exchange" && sha256sum backend.tar.zst inputs.txt targets.txt > SHA256SUMS)
+      - name: Verify package identity, ABI, signature and digest
+        id: verify
+        if: env.HANDOFF_STAGE == 'consumer'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/chromium/src"
+          apk="$PWD/out/kiwinext-arm64/apks/ChromePublic.apk"
+          test -s "$apk"
+          sdk_tools="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n1)"
+          "$sdk_tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-details.txt"
+          grep -F "package: name='io.github.ktclat.kiwinext.dev'" "$RUNNER_TEMP/apk-details.txt"
+          grep -E "^native-code:.*'arm64-v8a'([[:space:]]|$)" "$RUNNER_TEMP/apk-details.txt"
+          printf 'Verifier directory: %s\n' "$sdk_tools"
+          "$sdk_tools/apksigner" version
+          set +e
+          LC_ALL=C "$sdk_tools/apksigner" verify --verbose --print-certs "$apk" 2>&1 | tee "$RUNNER_TEMP/apk-signature.txt"
+          sig_status=("${PIPESTATUS[@]}")
+          set -e
+          if (( sig_status[0] != 0 || sig_status[1] != 0 )); then
+            echo "::error::APK signature verifier exit ${sig_status[0]}; transcript write exit ${sig_status[1]}"
+            exit 1
+          fi
+          if ! python3 "$GITHUB_WORKSPACE/tools/check_apk_signer.py" "$RUNNER_TEMP/apk-signature.txt"; then
+            echo "::error::Cryptographic verification passed, but the signer report could not prove one matching pinned certificate"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/apk-signature.txt" >> "$RUNNER_TEMP/apk-details.txt"
+          "$sdk_tools/zipalign" -c -P 16 -v 4 "$apk" > "$RUNNER_TEMP/apk-page-alignment.txt"
+          python3 "$GITHUB_WORKSPACE/qa/android-arm64/check-arm64.py" "$apk" | tee -a "$RUNNER_TEMP/apk-page-alignment.txt"
+          stage="$RUNNER_TEMP/kiwi-engine-qa"
+          mkdir "$stage"
+          cp "$apk" "$stage/kiwinext-arm64-dev.apk"
+          cp "$RUNNER_TEMP/apk-details.txt" "$RUNNER_TEMP/apk-page-alignment.txt" "$stage/"
+          git rev-parse HEAD > "$stage/chromium-commit.txt"
+          printf '%s\n' "$GITHUB_SHA" > "$stage/kiwi-workflow-commit.txt"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > "$stage/kiwi-source-commit.txt"
+          printf '%s\n' "$CHAIN_KEY" > "$stage/arm64-cache-source.txt"
+          cp out/kiwinext-arm64/args.gn "$stage/build-args.gn"
+          printf '%s\n' "$DEPOT_TOOLS_REVISION" > "$stage/depot-tools-commit.txt"
+          printf '%s\n' "$ANDROID_GN_PATCH_SHA256" > "$stage/android-gn-patch-sha256.txt"
+          printf '%s\n' "$PHONE_MENU_PATCH_SHA256" > "$stage/phone-menu-patch-sha256.txt"
+          (cd "$stage" && sha256sum kiwinext-arm64-dev.apk | tee SHA256SUMS.txt)
+      - name: Upload verified engineering APK for engineering tests only
+        if: env.HANDOFF_STAGE == 'consumer' && steps.verify.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: arm64-engine-feasibility-only
+          path: ${{ runner.temp }}/kiwi-engine-qa/
+          if-no-files-found: error
+          retention-days: 7
