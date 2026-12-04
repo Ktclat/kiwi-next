@@ -79,11 +79,21 @@ jobs:
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           mkdir -p "$EVIDENCE_DIRECTORY"
           sed -e 's/;default;x86_64/;google_apis;x86_64/g' \
-              -e 's@/android-35/default/x86_64/@/android-35/google_apis/x86_64/@g' \
+              -e 's/android-35/android-36/g' \
+              -e 's@/default/x86_64/@/google_apis/x86_64/@g' \
               qa/android-phone/device-evidence.sh > "$RUNNER_TEMP/device-evidence.sh"
-          grep -qF 'system-images;android-35;google_apis;x86_64' "$RUNNER_TEMP/device-evidence.sh"
+          grep -qF 'system-images;android-36;google_apis;x86_64' "$RUNNER_TEMP/device-evidence.sh"
           source "$RUNNER_TEMP/device-evidence.sh"
-          trap collect_and_stop EXIT
+          finish() {
+            local status=$?
+            if [[ -n "${emulator_pid:-}" ]] && kill -0 "$emulator_pid"; then
+              adb logcat -d -t 2200 > "$EVIDENCE_DIRECTORY/logcat.txt" 2>&1 || true
+            fi
+            (exit "$status") || collect_and_stop
+            if (( status == 0 )); then collect_and_stop; fi
+            return "$status"
+          }
+          trap finish EXIT
           if ! command -v convert >/dev/null || ! command -v tesseract >/dev/null; then
             sudo -n apt-get update -qq
             sudo -n apt-get install --no-install-recommends -y tesseract-ocr tesseract-ocr-eng imagemagick
