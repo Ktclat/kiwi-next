@@ -113,8 +113,42 @@ jobs:
           } | tee "$EVIDENCE_DIRECTORY/translation.txt"
           adb shell getprop ro.product.cpu.abilist64 | tr -d '\r' | tr ',' '\n' | grep -Fx arm64-v8a
           adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r' | grep -E '^lib[^[:space:]]+\.so$'
-          adb install "$apk" | tee "$EVIDENCE_DIRECTORY/install.txt"
-          grep -Fx Success "$EVIDENCE_DIRECTORY/install.txt"
+          device_adb=("$ANDROID_HOME/platform-tools/adb" -s "$KIWI_QA_SERIAL")
+          current_user="$(adb shell am get-current-user | tr -d '\r')"
+          [[ "$current_user" =~ ^[0-9]+$ ]]
+          echo "Waiting for emulator user $current_user to be fully unlocked"
+          until_unlock=$((SECONDS + 120))
+          state=UNKNOWN
+          while (( SECONDS < until_unlock )); do
+            if observed="$(timeout 8 "${device_adb[@]}" shell am get-started-user-state "$current_user" 2>&1)"; then
+              state="${observed//$'\r'/}"
+              printf '%s %s\n' "$(date -u +%FT%TZ)" "$state" >> "$EVIDENCE_DIRECTORY/user-unlock.txt"
+              if [[ "$state" == RUNNING_UNLOCKED ]]; then break; fi
+            else
+              printf '%s state query failed: %s\n' "$(date -u +%FT%TZ)" "$observed" >> "$EVIDENCE_DIRECTORY/user-unlock.txt"
+            fi
+            sleep 2
+          done
+          if [[ "$state" != RUNNING_UNLOCKED ]]; then
+            cat "$EVIDENCE_DIRECTORY/user-unlock.txt"
+            echo "Emulator user did not reach RUNNING_UNLOCKED before installation"
+            exit 1
+          fi
+          echo "Emulator user is RUNNING_UNLOCKED; installing the verified APK"
+          install_started=$SECONDS
+          install_status=0
+          timeout --kill-after=10s 180s "${device_adb[@]}" install "$apk" > "$EVIDENCE_DIRECTORY/install.txt" 2>&1 ||
+            install_status=$?
+          cat "$EVIDENCE_DIRECTORY/install.txt"
+          printf 'APK install exit=%s elapsed=%ss\n' "$install_status" "$((SECONDS - install_started))" |
+            tee "$EVIDENCE_DIRECTORY/install-timing.txt"
+          if (( install_status != 0 )) || ! grep -Fx Success "$EVIDENCE_DIRECTORY/install.txt"; then
+            adb shell pm path "$KIWI_PACKAGE" > "$EVIDENCE_DIRECTORY/install-package-state.txt" 2>&1 || true
+            adb shell dumpsys package "$KIWI_PACKAGE" > "$EVIDENCE_DIRECTORY/install-package-dump.txt" 2>&1 || true
+            echo "No successful APK installation confirmed; UI checks did not run"
+            if (( install_status != 0 )); then exit "$install_status"; fi
+            exit 1
+          fi
           adb shell dumpsys package "$KIWI_PACKAGE" > "$EVIDENCE_DIRECTORY/installed-package.txt"
           grep -F 'primaryCpuAbi=arm64-v8a' "$EVIDENCE_DIRECTORY/installed-package.txt"
           adb shell cmd connectivity airplane-mode enable
