@@ -87,11 +87,10 @@ jobs:
           finish() {
             local status=$?
             if [[ -n "${emulator_pid:-}" ]] && kill -0 "$emulator_pid"; then
-              adb logcat -d -t 2200 > "$EVIDENCE_DIRECTORY/logcat.txt" 2>&1 || true
+              adb logcat -b main -b system -d -t 2200 > "$EVIDENCE_DIRECTORY/logcat.txt" 2>&1 || true
             fi
-            (exit "$status") || collect_and_stop
-            if (( status == 0 )); then collect_and_stop; fi
-            return "$status"
+            (exit "$status") || { collect_and_stop; return "$status"; }
+            collect_and_stop
           }
           trap finish EXIT
           if ! command -v convert >/dev/null || ! command -v tesseract >/dev/null; then
@@ -118,16 +117,90 @@ jobs:
           grep -Fx Success "$EVIDENCE_DIRECTORY/install.txt"
           adb shell dumpsys package "$KIWI_PACKAGE" > "$EVIDENCE_DIRECTORY/installed-package.txt"
           grep -F 'primaryCpuAbi=arm64-v8a' "$EVIDENCE_DIRECTORY/installed-package.txt"
+          adb shell cmd connectivity airplane-mode enable
+          python3 -u -m http.server 8000 --bind 127.0.0.1 --directory fixtures >"$EVIDENCE_DIRECTORY/http.txt" 2>&1 &
+          server_pid=$!
+          for attempt in {1..12}; do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:8000/fixture.html >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent --max-time 2 http://127.0.0.1:8000/fixture.html >/dev/null
+          adb reverse tcp:8000 tcp:8000
+          adb shell mkdir -p /sdcard/Download/KiwiMv3Fixture
+          for file in fixtures/mv3-localhost/*; do adb push "$file" /sdcard/Download/KiwiMv3Fixture/; done
           python3 -u - <<'PYTHON' | tee "$EVIDENCE_DIRECTORY/visual-smoke.txt"
-          import runpy
-          ui = runpy.run_path("qa/android-phone/phone-mv3-ui.py")
-          ui["launch"]()
-          ui["snapshot"]("01-first-launch", ui["PKG"])
-          ui["first_run"]()
-          ui["snapshot"]("02-browser-home", ui["PKG"])
-          if not ui["menu_check"]():
-              raise SystemExit("Extension management not reached from menu")
-          print("Exact ARM64 APK ran through translation; first launch, home, and menu were captured.")
+          import importlib.util
+          import subprocess
+          import time
+          import xml.etree.ElementTree as ET
+
+          spec = importlib.util.spec_from_file_location("kiwi_phone_ui", "qa/android-phone/phone-mv3-ui.py")
+          phone = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(phone)
+          # Do not accept a stale XML dump when Android returns a null root.
+          normal_screen = phone.screen
+          transient = (ET.ParseError, subprocess.CalledProcessError, subprocess.TimeoutExpired)
+
+          def fresh_screen(png=None):
+              phone.adb("shell", "rm", "-f", phone.WINDOW, limit=5)
+              raw, nodes = normal_screen(png)
+              if not nodes:
+                  raise ET.ParseError("Accessibility tree has no nodes")
+              return raw, nodes
+
+          def install_guard():
+              # Only launch/first-run gets extra time; the normal MV3 checks keep
+              # their existing assertions and timeouts.
+              attempts = 0
+              deadline = time.monotonic() + 60
+
+              def startup_screen(png=None):
+                  nonlocal attempts
+                  while True:
+                      try:
+                          return fresh_screen(png)
+                      except transient as exc:
+                          attempts += 1
+                          print(f"Start-up UI tree unavailable ({attempts}): {type(exc).__name__}", flush=True)
+                          prefix = phone.OUT / f"startup-retry-{attempts:02d}"
+                          for suffix, cmd in (
+                              (".png", ("exec-out", "screencap", "-p")),
+                              (".focus.txt", ("shell", "dumpsys", "window", "windows")),
+                              (".pid.txt", ("shell", "pidof", phone.PKG)),
+                          ):
+                              try:
+                                  prefix.with_suffix(suffix).write_bytes(phone.adb(*cmd, limit=5))
+                              except transient:
+                                  pass
+                          if attempts >= 5 or time.monotonic() >= deadline:
+                              raise AssertionError("No usable Android UI tree during bounded launch wait") from exc
+                          png = None
+                          time.sleep(2)
+
+              phone.screen = startup_screen
+
+          # First establish a live foreground and an inspectable UI. Never
+          # infer launch success from a screenshot, missing tree, or install alone.
+          try:
+              install_guard()
+              phone.launch()
+              phone.first_run()
+              phone.screen = fresh_screen
+              nodes = phone.snapshot("02-browser-ready", phone.PKG)
+              if not any(phone.url_field(n) and n.get("package") == phone.PKG for n in nodes):
+                  raise AssertionError("Address bar not present in the browser-ready snapshot")
+              print("Translated ARM64: browser address bar observed.", flush=True)
+              phone.main()
+          except Exception:
+              for suffix, cmd in (
+                  ("exit-info.txt", ("shell", "dumpsys", "activity", "exit-info", phone.PKG)),
+                  ("activities.txt", ("shell", "dumpsys", "activity", "activities")),
+              ):
+                  try:
+                      (phone.OUT.parent / suffix).write_bytes(phone.adb(*cmd, limit=8))
+                  except transient:
+                      pass
+              raise
           PYTHON
       - name: Upload visual evidence even if a checkpoint fails
         if: ${{ !cancelled() }}
