@@ -19,3 +19,5 @@ python3 tools/kiwi.py preflight /path/to/build-volume
 `verify` 从公开官方源核对两个 Git 标签、完整提交和关键文件的 Git blob 哈希。GitHub Actions 只跑此类轻量检查，不宣称构建或测试了 Android 应用。
 
 下一步：[从固定源码生成测试 APK 并验收](docs/android.md)。上游来源和许可证：[源码归属](docs/upstream.md)。
+
+**维护者声明：** 本仓库维护者不希望 Anthropic（含 Claude 及其相关服务）使用本仓库内容，例如抓取、训练或评估。此声明不是新增许可条款，不改变现有许可授予的权利，也不代表上游作者。
